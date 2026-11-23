@@ -1,22 +1,8 @@
 // QASALO: interface rendering and interactions (visual prototype)
+// Department tiles are live now: see dashboard.js.
 
 (function () {
   const $ = (id) => document.getElementById(id);
-
-  // ---------- Departments ----------
-  $("departments").innerHTML = DEPARTMENTS.map(
-    (d) => `
-    <div class="dept" style="--tile:${d.color}">
-      <div class="dept-icon">${d.icon}</div>
-      <div class="dept-name">${d.name}</div>
-      <div class="dept-desc">${d.desc}</div>
-      <div class="bar"><span style="width:${d.progress}%"></span></div>
-      <div class="dept-foot">
-        <span>${d.progress}% (demo)</span>
-        <span class="badge">${d.pending} pending</span>
-      </div>
-    </div>`
-  ).join("");
 
   // ---------- Pipeline ----------
   const maxCount = Math.max(...PIPELINE.map((p) => p.count));
