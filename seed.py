@@ -15,11 +15,19 @@ CONTACTS = {
     "S10": ("555-0110", "mei.okafor@example.com", "65 Sunrise Terrace, Phoenix, AZ 85001"),
 }
 
+# Fictional dates each seller was added to the system
+ADDED = {
+    "S01": "2026-10-02", "S02": "2026-10-09", "S03": "2026-11-18",
+    "S04": "2026-10-21", "S05": "2026-10-14", "S06": "2026-11-19",
+    "S07": "2026-10-28", "S08": "2026-10-05", "S09": "2026-11-21",
+    "S10": "2026-11-22",
+}
+
 _done = False
 
 
 def ensure_seeded():
-    """Create tables and load fictional records if the database is empty."""
+    """Create tables, load fictional records if empty, backfill 'added' dates."""
     global _done
     if _done or not db.enabled():
         return
@@ -30,10 +38,10 @@ def ensure_seeded():
             phone, email, addr = CONTACTS[s["id"]]
             db.execute(
                 "INSERT INTO sellers (id, name, phone, email, mailing_address, "
-                "responded, last_response, note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
-                "ON CONFLICT (id) DO NOTHING",
+                "responded, last_response, note, added) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING",
                 (s["id"], s["name"], phone, email, addr,
-                 s["responded"], s["last_response"], s["note"]),
+                 s["responded"], s["last_response"], s["note"], ADDED[s["id"]]),
             )
         for p in PROPERTIES:
             db.execute(
@@ -43,4 +51,6 @@ def ensure_seeded():
                 (p["id"], p["apn"], p["county"], p["state"], p["acres"],
                  p["status"], p["owner"], p["asking"], p["updated"]),
             )
+    for sid, d in ADDED.items():
+        db.execute("UPDATE sellers SET added = %s WHERE id = %s AND added IS NULL", (d, sid))
     _done = True
