@@ -11,6 +11,13 @@
   input.placeholder = "Ask Qalo...";
   body.innerHTML = "";
 
+  // Ask the home-screen tiles and pipeline to re-read Neon right now.
+  function refreshTiles() {
+    try {
+      if (window.QasaloDashboard) window.QasaloDashboard.refresh();
+    } catch (err) { /* tiles are optional; never break chat */ }
+  }
+
   function add(role, text) {
     const div = document.createElement("div");
     div.className = "msg " + (role === "user" ? "you" : "gm");
@@ -128,6 +135,7 @@
       result.textContent = msg;
       history.push({ role: "assistant", content: "[System] " + msg });
       body.scrollTop = body.scrollHeight;
+      refreshTiles();
     }
     yes.addEventListener("click", function () { decide("confirm"); });
     no.addEventListener("click", function () { decide("cancel"); });
@@ -164,6 +172,8 @@
       if (c.type === "confirm") addConfirm(c);
       else addContact(c);
     });
+    // A new Confirm card changes the "awaiting confirmation" count on the Contracts tile.
+    if (cards.some(function (c) { return c.type === "confirm"; })) refreshTiles();
     body.scrollTop = body.scrollHeight;
     busy = false;
   }
