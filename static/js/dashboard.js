@@ -1,4 +1,4 @@
-// QASALO: live department tiles. Reads /api/dashboard. Never shows demo numbers.
+// QASALO: live department tiles and pipeline. Reads /api/dashboard. Never shows demo numbers.
 (function () {
   "use strict";
 
@@ -22,6 +22,71 @@
     };
   });
 
+  // ---------- Pipeline card ----------
+  var PIPE_COLORS = {
+    "Researched": "var(--blue)",
+    "Contacted": "var(--peach)",
+    "Negotiating": "var(--coral)",
+    "Under Contract": "var(--lavender)",
+    "Listed": "var(--teal)",
+    "Sold": "var(--mint)"
+  };
+  var pipeBox = document.getElementById("pipeline");
+  var pipeCard = pipeBox ? pipeBox.closest(".card") : null;
+  var pipeTag = pipeCard ? pipeCard.querySelector(".demo-tag, .live-tag") : null;
+  if (pipeTag) pipeTag.className = "live-tag";
+
+  function setPipeTag(state, text) {
+    if (!pipeTag) return;
+    pipeTag.setAttribute("data-state", state);
+    pipeTag.textContent = text;
+  }
+
+  function pipeMessage(text) {
+    if (!pipeBox) return;
+    pipeBox.textContent = "";
+    var p = document.createElement("p");
+    p.className = "cal-selected";
+    p.textContent = text;
+    pipeBox.appendChild(p);
+  }
+
+  function renderPipeline(rows) {
+    if (!pipeBox) return;
+    pipeBox.textContent = "";
+    var max = 1;
+    rows.forEach(function (r) { max = Math.max(max, Number(r.count) || 0); });
+    rows.forEach(function (r) {
+      var n = Number(r.count) || 0;
+      var row = document.createElement("div");
+      row.className = "stage";
+
+      var label = document.createElement("span");
+      label.className = "stage-label";
+      label.textContent = r.label;
+
+      var bar = document.createElement("div");
+      bar.className = "bar";
+      var fill = document.createElement("span");
+      fill.style.width = (n / max * 100) + "%";
+      fill.style.background = PIPE_COLORS[r.label] || "var(--blue)";
+      bar.appendChild(fill);
+
+      var cnt = document.createElement("span");
+      cnt.className = "stage-count";
+      cnt.textContent = n.toLocaleString();
+
+      row.appendChild(label);
+      row.appendChild(bar);
+      row.appendChild(cnt);
+      pipeBox.appendChild(row);
+    });
+  }
+
+  setPipeTag("loading", "Checking\u2026");
+  pipeMessage("Loading\u2026");
+
+  // ---------- Shared helpers ----------
   var lastOk = null;
   var inFlight = false;
 
@@ -70,6 +135,8 @@
     });
     updateLabels();
     setTag("error", "Offline");
+    setPipeTag("error", "Offline");
+    pipeMessage("Live data unavailable.");
     setNote(message);
   }
 
@@ -87,6 +154,8 @@
         setTile(k, "empty", "No records", "0", "No records found");
       });
       setTag("empty", "No records");
+      setPipeTag("empty", "No records");
+      pipeMessage("No records found.");
       updateLabels();
       return;
     }
@@ -108,6 +177,14 @@
 
     setTag("ok", "Live from database");
     updateLabels();
+
+    if (Array.isArray(d.pipeline) && d.pipeline.length) {
+      renderPipeline(d.pipeline);
+      setPipeTag("ok", "Live from database");
+    } else {
+      pipeMessage("Stage data unavailable.");
+      setPipeTag("error", "Offline");
+    }
   }
 
   function load() {
