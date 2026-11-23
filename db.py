@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS sellers (
     note TEXT
 );
 
+ALTER TABLE sellers ADD COLUMN IF NOT EXISTS added DATE;
+
 CREATE TABLE IF NOT EXISTS properties (
     id TEXT PRIMARY KEY,
     apn TEXT,
