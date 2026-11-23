@@ -23,8 +23,9 @@ def chat():
         if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
             clean.append({"role": m["role"], "content": m["content"][:800]})
     if not clean or clean[-1]["role"] != "user":
-        return jsonify({"reply": "Please type a question."}), 400
-    return jsonify({"reply": gm.answer(clean)})
+        return jsonify({"reply": "Please type a question.", "cards": []}), 400
+    reply, cards = gm.answer(clean)
+    return jsonify({"reply": reply, "cards": cards})
 
 
 if __name__ == "__main__":
