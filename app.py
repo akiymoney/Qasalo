@@ -1,4 +1,6 @@
-from flask import Flask, send_from_directory
+from flask import Flask, send_from_directory, request, jsonify
+
+import gm
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 
@@ -11,6 +13,18 @@ def index():
 @app.route("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.route("/api/chat", methods=["POST"])
+def chat():
+    data = request.get_json(silent=True) or {}
+    clean = []
+    for m in (data.get("messages") or [])[-6:]:
+        if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            clean.append({"role": m["role"], "content": m["content"][:800]})
+    if not clean or clean[-1]["role"] != "user":
+        return jsonify({"reply": "Please type a question."}), 400
+    return jsonify({"reply": gm.answer(clean)})
 
 
 if __name__ == "__main__":
