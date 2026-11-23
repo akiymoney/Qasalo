@@ -164,22 +164,23 @@ def _utc_now():
 
 @app.route("/api/dashboard")
 def dashboard():
-    """Home-screen tile data. state is 'ok', 'empty' or 'unavailable'; never demo figures."""
+    """Home-screen data. state is 'ok', 'empty' or 'unavailable'; never demo figures."""
     now = time.time()
     if _dash["data"] and now - _dash["at"] < DASH_TTL:
         return _json(_dash["data"])
 
     if not db.enabled():
         return _json({"state": "unavailable", "reason": "Database not connected",
-                      "tiles": None, "as_of": _utc_now()}, 503)
+                      "tiles": None, "pipeline": None, "as_of": _utc_now()}, 503)
     try:
         seed.ensure_seeded()
         s = db.dashboard_summary()
     except Exception:
         app.logger.exception("dashboard query failed")
         return _json({"state": "unavailable", "reason": "Database unreachable",
-                      "tiles": None, "as_of": _utc_now()}, 503)
+                      "tiles": None, "pipeline": None, "as_of": _utc_now()}, 503)
 
+    by_stage = s.get("by_stage") or {}
     empty = s["properties_total"] == 0 and s["sellers_total"] == 0
     data = {
         "state": "empty" if empty else "ok",
@@ -200,6 +201,8 @@ def dashboard():
                 "awaiting_confirmation": s["awaiting_confirmation"],
             },
         },
+        "pipeline": [{"label": st, "count": int(by_stage.get(st, 0))}
+                     for st in crm.STAGES],
     }
     _dash["at"], _dash["data"] = now, data
     return _json(data)
