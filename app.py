@@ -133,6 +133,9 @@ def logout():
     return redirect("/login")
 
 
+app.register_blueprint(crm.bp)
+
+
 @app.route("/")
 def index():
     return send_from_directory("static", "index.html")
