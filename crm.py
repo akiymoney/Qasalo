@@ -16,6 +16,8 @@ STAGES = ["Researched", "Contacted", "Negotiating", "Under Contract", "Listed", 
 KINDS = ["call", "email", "visit", "note"]
 SELLER_FIELDS = {"phone", "email", "mailing_address", "note"}
 PROPERTY_FIELDS = {"status", "asking"}
+COUNTY_STATUSES = ["Candidate", "Researching", "Approved", "Rejected"]
+COUNTY_FIELDS = {"research_status", "distance_miles", "acreage_min", "acreage_max", "notes"}
 
 PHONE_RE = re.compile(r"^[0-9+().\-\s]{7,25}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -74,6 +76,64 @@ def resolve_property(property_id):
         "FROM properties p WHERE p.id = %s",
         (str(property_id).upper(),))
     return rows[0] if rows else None
+
+
+def _state(v):
+    v = (v or "").strip().upper()
+    if not re.match(r"^[A-Z]{2}$", v):
+        raise ValueError("State must be a two-letter code, like AZ.")
+    return v
+
+
+def _county_name(v):
+    v = _text(v, 80, "County name", True)
+    v = re.sub(r"\s+county$", "", v, flags=re.I).strip()
+    if not v:
+        raise ValueError("County name is required.")
+    return v
+
+
+def _num(v, label, lo, hi):
+    if v is None or v == "":
+        return None
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(label + " must be a number.")
+    if n < lo or n > hi:
+        raise ValueError(label + " is out of range.")
+    return n
+
+
+def _county_status(v):
+    match = [s for s in COUNTY_STATUSES if s.lower() == str(v).strip().lower()]
+    if not match:
+        raise ValueError("County status must be one of: " + ", ".join(COUNTY_STATUSES))
+    return match[0]
+
+
+def resolve_county(county_id=None, name=None, state=None):
+    cols = ("SELECT id, name, state, research_status, distance_miles, "
+            "acreage_min, acreage_max, notes FROM counties ")
+    if county_id:
+        try:
+            rows = db.query(cols + "WHERE id = %s", (int(county_id),))
+        except (TypeError, ValueError):
+            return None, "County id must be a number."
+    elif name:
+        where, params = "WHERE LOWER(name) = LOWER(%s)", [_county_name(name)]
+        if state:
+            where += " AND state = %s"
+            params.append(_state(state))
+        rows = db.query(cols + where, params)
+    else:
+        return None, "Specify a county by id or name."
+    if len(rows) == 1:
+        return rows[0], None
+    if not rows:
+        return None, "No matching county found."
+    return None, "More than one county matches: " + ", ".join(
+        "%s %s, %s" % (r["id"], r["name"], r["state"]) for r in rows[:5])
 
 
 # ---------- builders: validate and describe a change (nothing is written) ----------
@@ -139,6 +199,63 @@ def b_update_property(property_id=None, status=None, asking=None):
         parts.append("asking %s \u2192 ${:,}".format(fields["asking"]) % old)
     return ({"type": "update_property", "property_id": p["id"], "fields": fields},
             "Update %s: %s" % (p["id"], "; ".join(parts)))
+
+
+def b_add_county(name=None, state=None, distance_miles=None, acreage_min=None,
+                 acreage_max=None, notes=None, research_status=None):
+    name = _county_name(name)
+    st = _state(state)
+    dup = db.query("SELECT id FROM counties WHERE LOWER(name) = LOWER(%s) AND state = %s",
+                   (name, st))
+    if dup:
+        raise ValueError("%s, %s already exists as county %s. Update that county instead."
+                         % (name, st, dup[0]["id"]))
+    dist = _num(distance_miles, "Distance", 0, 3000)
+    lo = _num(acreage_min, "Minimum acreage", 0, 100000)
+    hi = _num(acreage_max, "Maximum acreage", 0, 100000)
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError("Minimum acreage cannot be above maximum acreage.")
+    status = _county_status(research_status) if research_status else "Candidate"
+    a = {"type": "add_county", "name": name, "state": st,
+         "distance_miles": int(round(dist)) if dist is not None else None,
+         "acreage_min": lo, "acreage_max": hi, "research_status": status,
+         "notes": _text(notes, 500, "Notes")}
+    bits = [status]
+    if a["distance_miles"] is not None:
+        bits.append("%d miles from a major city" % a["distance_miles"])
+    if lo is not None or hi is not None:
+        bits.append("acreage %s to %s" % ("any" if lo is None else "%g" % lo,
+                                          "any" if hi is None else "%g" % hi))
+    return a, "Add county %s, %s (%s)" % (name, st, "; ".join(bits))
+
+
+def b_update_county(county_id=None, name=None, state=None, research_status=None,
+                    distance_miles=None, acreage_min=None, acreage_max=None, notes=None):
+    c, err = resolve_county(county_id, name, state)
+    if err:
+        raise ValueError(err)
+    fields = {}
+    if research_status is not None:
+        fields["research_status"] = _county_status(research_status)
+    if distance_miles is not None:
+        fields["distance_miles"] = int(round(_num(distance_miles, "Distance", 0, 3000)))
+    if acreage_min is not None:
+        fields["acreage_min"] = _num(acreage_min, "Minimum acreage", 0, 100000)
+    if acreage_max is not None:
+        fields["acreage_max"] = _num(acreage_max, "Maximum acreage", 0, 100000)
+    if notes is not None:
+        fields["notes"] = _text(notes, 500, "Notes")
+    fields = {k: v for k, v in fields.items() if v != c[k]}
+    if not fields:
+        raise ValueError("Nothing to update.")
+    lo = fields.get("acreage_min", c["acreage_min"])
+    hi = fields.get("acreage_max", c["acreage_max"])
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError("Minimum acreage cannot be above maximum acreage.")
+    parts = ["%s: %s \u2192 %s" % (k, "empty" if c[k] is None else c[k],
+                                   "empty" if v is None else v) for k, v in fields.items()]
+    return ({"type": "update_county", "county_id": c["id"], "fields": fields},
+            "Update county %s, %s (%s): %s" % (c["name"], c["state"], c["id"], "; ".join(parts)))
 
 
 def b_record_note(note=None, seller_id=None, seller_name=None, property_id=None, kind="note"):
@@ -220,6 +337,8 @@ BUILDERS = {
     "add_seller": b_add_seller,
     "update_seller": b_update_seller,
     "update_property": b_update_property,
+    "add_county": b_add_county,
+    "update_county": b_update_county,
     "record_note": b_record_note,
     "create_task": b_create_task,
     "complete_task": b_complete_task,
@@ -298,6 +417,33 @@ def _execute(cur, batch, a, summary):
         cur.execute("UPDATE properties SET " + sets + ", updated = CURRENT_DATE WHERE id = %s",
                     list(cols.values()) + [a["property_id"]])
         _audit(cur, batch, t, "properties", a["property_id"], dict(old), cols, summary)
+
+    elif t == "add_county":
+        cur.execute(
+            "INSERT INTO counties (name, state, distance_miles, acreage_min, acreage_max, "
+            "research_status, notes) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (a["name"], a["state"], a["distance_miles"], a["acreage_min"],
+             a["acreage_max"], a["research_status"], a["notes"]))
+        cid = cur.fetchone()["id"]
+        # Link existing parcels of that county. Links only: no parcel stage changes.
+        cur.execute("UPDATE properties SET county_id = %s WHERE county_id IS NULL "
+                    "AND LOWER(county) = LOWER(%s) AND UPPER(state) = %s",
+                    (cid, a["name"], a["state"]))
+        _audit(cur, batch, t, "counties", cid, None, a, summary)
+
+    elif t == "update_county":
+        cols = a["fields"]
+        if not set(cols) <= COUNTY_FIELDS:
+            raise ValueError("Blocked field.")
+        cur.execute("SELECT " + ", ".join(cols) + " FROM counties WHERE id = %s FOR UPDATE",
+                    (a["county_id"],))
+        old = cur.fetchone()
+        if not old:
+            raise ValueError("County no longer exists.")
+        sets = ", ".join("%s = %%s" % k for k in cols)
+        cur.execute("UPDATE counties SET " + sets + " WHERE id = %s",
+                    list(cols.values()) + [a["county_id"]])
+        _audit(cur, batch, t, "counties", a["county_id"], dict(old), cols, summary)
 
     elif t == "record_note":
         cur.execute("INSERT INTO activity (seller_id, property_id, kind, note) "
