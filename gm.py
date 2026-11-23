@@ -23,7 +23,8 @@ INSTRUCTIONS = (
     "principal. Answer only from tool results and never invent records. The data is "
     "fictional sample data for now; say so if asked. "
     "You cannot change records directly. To add or change data, call the write tools "
-    "(add_seller, update_seller, update_property, record_note, create_task, complete_task). "
+    "(add_seller, update_seller, update_property, add_county, update_county, record_note, "
+    "create_task, complete_task). "
     "They only PREPARE changes: the system then shows the owner a Confirm card, and nothing is "
     "saved until the owner taps Confirm. After preparing, say briefly what you prepared "
     "and that it awaits confirmation. Never say a change is saved. If a seller owns "
@@ -50,6 +51,10 @@ INSTRUCTIONS = (
     "Be brief. Answer exactly once. Never repeat yourself or add filler. Never use "
     "tables or markdown; use short plain lines, one record per line. If a question is "
     "ambiguous, state your interpretation in one sentence. "
+    "County research status (Candidate, Researching, Approved, Rejected) is separate from a "
+    "property's pipeline stage: changing one never changes the other. For questions about "
+    "counties or markets, call list_counties. Distance is miles to a major city; if it is "
+    "empty, say it is not stored. "
     "Today is {today}. Pipeline stages: " + ", ".join(STAGES) + "."
 )
 
@@ -141,6 +146,34 @@ def search_sellers(ctx, name=None, responded=None, responded_since=None,
         owned = [p["id"] for p in PROPERTIES if p["owner"] == s["id"]]
         out.append(dict(s, properties=owned))
     return {"total_matches": len(rows), "rows": out}
+
+
+def list_counties(ctx, name=None, state=None, research_status=None):
+    """Research-level view of counties, with how many parcels each holds."""
+    if not db.enabled():
+        return {"error": "Counties need the database, which is not connected."}
+    where, params = [], []
+    if name:
+        where.append("c.name ILIKE %s")
+        params.append("%" + name.replace(" County", "").replace(" county", "").strip() + "%")
+    if state:
+        where.append("UPPER(c.state) = %s")
+        params.append(state.strip().upper())
+    if research_status:
+        where.append("LOWER(c.research_status) = %s")
+        params.append(research_status.strip().lower())
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    total = db.query("SELECT COUNT(*) AS n FROM counties c" + clause, params)[0]["n"]
+    rows = db.query(
+        "SELECT c.id, c.name, c.state, c.research_status, c.distance_miles, "
+        "c.acreage_min, c.acreage_max, c.notes, COUNT(p.id) AS parcels "
+        "FROM counties c LEFT JOIN properties p ON p.county_id = c.id"
+        + clause + " GROUP BY c.id ORDER BY c.state, c.name LIMIT 25",
+        params,
+    )
+    by_status = {r["research_status"]: r["n"] for r in db.query(
+        "SELECT research_status, COUNT(*) AS n FROM counties GROUP BY research_status")}
+    return {"total_matches": total, "rows": rows, "all_counties_by_status": by_status}
 
 
 def pipeline_summary(ctx):
@@ -318,6 +351,7 @@ SELLER_REF = {"seller_id": STR, "seller_name": STR}
 TOOL_FUNCS = {
     "search_properties": search_properties,
     "search_sellers": search_sellers,
+    "list_counties": list_counties,
     "pipeline_summary": pipeline_summary,
     "show_contacts": show_contacts,
     "get_history": get_history,
@@ -334,6 +368,11 @@ TOOLS = [
     _tool("search_sellers", "Find sellers. Dates are YYYY-MM-DD. added_since = added on or after.",
           {"name": STR, "responded": {"type": "boolean"}, "responded_since": STR,
            "added_since": STR}),
+    _tool("list_counties",
+          "List counties (research level) with research status, distance, acreage criteria "
+          "and parcel counts. Returns total_matches, up to 25 rows and counts by status.",
+          {"name": STR, "state": STR,
+           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}}),
     _tool("pipeline_summary", "Count of properties in each pipeline stage.", {}),
     _tool("show_contacts", "Display contact cards (phone, email, address). Max 5.",
           {"seller_ids": {"type": "array", "items": STR}, "name": STR, "property_id": STR}),
@@ -357,6 +396,19 @@ TOOLS = [
     _tool("update_property", "PREPARE changing a property's status or asking price.",
           {"property_id": STR, "status": {"type": "string", "enum": STAGES},
            "asking": {"type": "number"}}, ["property_id"]),
+    _tool("add_county", "PREPARE adding a county to research (owner must confirm). state is "
+          "a two-letter code. distance_miles is miles to a major city.",
+          {"name": STR, "state": STR, "distance_miles": {"type": "number"},
+           "acreage_min": {"type": "number"}, "acreage_max": {"type": "number"},
+           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}, "notes": STR},
+          ["name", "state"]),
+    _tool("update_county", "PREPARE changing a county's research status, distance, acreage "
+          "criteria or notes. Identify it by county_id, or by name and state. Never changes "
+          "any property's stage.",
+          {"county_id": {"type": "integer"}, "name": STR, "state": STR,
+           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES},
+           "distance_miles": {"type": "number"}, "acreage_min": {"type": "number"},
+           "acreage_max": {"type": "number"}, "notes": STR}),
     _tool("record_note", "PREPARE recording a call, email, visit or note.",
           dict(SELLER_REF, property_id=STR, note=STR,
                kind={"type": "string", "enum": crm.KINDS}), ["note"]),
