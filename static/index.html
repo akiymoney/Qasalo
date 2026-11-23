@@ -83,17 +83,67 @@
       <div class="gm-info">
         <span class="gm-label">General Manager</span>
         <h2>GM Workspace</h2>
-        <p>Your departments report here. Ask Qalo about the sample records. Qalo is read-only and uses fictional data.</p>
+        <p>Your departments report here. Ask Qalo about your records, or tell Qalo what to change. Nothing is saved until you tap Confirm. Records are fictional sample data.</p>
         <button class="btn" id="open-chat" type="button">Open GM chat</button>
       </div>
     </section>
 
-    <!-- Departments -->
+    <!-- Live department summary (reads /api/dashboard) -->
     <section class="section">
       <div class="section-head">
-        <h3>Department workspaces</h3>
-        <span class="demo-tag">Demo data</span>
+        <h3>Department summary</h3>
+        <span class="live-tag" id="live-tag" data-state="loading">Checking&hellip;</span>
       </div>
+      <div class="live-grid" id="live-tiles">
+
+        <article class="live-tile" data-tile="research" data-state="loading">
+          <div class="live-top">
+            <span class="live-name">Research</span>
+            <span class="live-status">Loading</span>
+          </div>
+          <div class="live-value">&ndash;</div>
+          <div class="live-label">Properties tracked</div>
+          <div class="live-detail"></div>
+          <div class="live-foot">
+            <span class="live-updated"></span>
+            <span class="live-open">Workspace coming soon</span>
+          </div>
+        </article>
+
+        <article class="live-tile" data-tile="seller_relations" data-state="loading">
+          <div class="live-top">
+            <span class="live-name">Seller Relations</span>
+            <span class="live-status">Loading</span>
+          </div>
+          <div class="live-value">&ndash;</div>
+          <div class="live-label">Seller responses, last 7 days</div>
+          <div class="live-detail"></div>
+          <div class="live-foot">
+            <span class="live-updated"></span>
+            <span class="live-open">Workspace coming soon</span>
+          </div>
+        </article>
+
+        <article class="live-tile" data-tile="contracts" data-state="loading">
+          <div class="live-top">
+            <span class="live-name">Contracts</span>
+            <span class="live-status">Loading</span>
+          </div>
+          <div class="live-value">&ndash;</div>
+          <div class="live-label">Under contract</div>
+          <div class="live-detail"></div>
+          <div class="live-foot">
+            <span class="live-updated"></span>
+            <span class="live-open">Workspace coming soon</span>
+          </div>
+        </article>
+
+      </div>
+      <p class="live-note" id="live-note" hidden></p>
+    </section>
+
+    <!-- Old demo department tiles: hidden, kept only so existing scripts still find #departments -->
+    <section class="section" hidden>
       <div class="dept-grid" id="departments"></div>
     </section>
 
@@ -148,7 +198,7 @@
     </section>
 
     <footer class="footer">
-      QASALO prototype &middot; Charts, counts and activity are demonstration data. Qalo searches fictional sample records stored in a database. No real data yet. <a href="/logout" style="color:inherit">Log out</a>
+      QASALO prototype &middot; Department tiles read live from the database. The pipeline overview, charts and calendar are still demonstration data. Records are fictional samples. <a href="/logout" style="color:inherit">Log out</a>
     </footer>
   </div>
 
@@ -169,5 +219,6 @@
   <script src="/static/js/departments.js"></script>
   <script src="/static/js/app.js"></script>
   <script src="/static/js/chat.js"></script>
+  <script src="/static/js/dashboard.js"></script>
 </body>
 </html>
