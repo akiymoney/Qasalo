@@ -63,8 +63,16 @@ def resolve_seller(seller_id=None, seller_name=None):
 
 
 def resolve_property(property_id):
-    rows = db.query("SELECT id, status, asking, owner_id FROM properties WHERE id = %s",
-                    (str(property_id).upper(),))
+    # owner_id is the primary CURRENT owner from ownership_records (largest
+    # share, then oldest record). Falls back to the legacy properties.owner_id.
+    rows = db.query(
+        "SELECT p.id, p.status, p.asking, "
+        "COALESCE((SELECT o.owner_id FROM ownership_records o "
+        "          WHERE o.parcel_id = p.id AND o.end_date IS NULL "
+        "          ORDER BY o.share_pct DESC NULLS LAST, o.id LIMIT 1), "
+        "         p.owner_id) AS owner_id "
+        "FROM properties p WHERE p.id = %s",
+        (str(property_id).upper(),))
     return rows[0] if rows else None
 
 
