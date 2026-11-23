@@ -1,4 +1,5 @@
 import os
+import copy
 import json
 import datetime
 import requests
@@ -338,7 +339,20 @@ def daily_briefing(ctx):
 
 # ---------- Tool registry ----------
 
+def _nullable(spec):
+    """Models often send null for fields they leave out; accept it in the schema."""
+    spec = copy.deepcopy(spec)
+    t = spec.get("type")
+    if isinstance(t, str):
+        spec["type"] = [t, "null"]
+    if "enum" in spec and None not in spec["enum"]:
+        spec["enum"] = list(spec["enum"]) + [None]
+    return spec
+
+
 def _tool(name, desc, props, required=None):
+    req = set(required or [])
+    props = {k: (v if k in req else _nullable(v)) for k, v in props.items()}
     p = {"type": "object", "properties": props}
     if required:
         p["required"] = required
@@ -425,6 +439,7 @@ def run_tool(name, args, ctx):
     func = TOOL_FUNCS.get(name)
     if not func:
         return {"error": "unknown tool"}
+    args = {k: v for k, v in (args or {}).items() if v is not None}
     try:
         return func(ctx, **args)
     except TypeError:
