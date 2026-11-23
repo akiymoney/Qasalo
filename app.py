@@ -7,8 +7,10 @@ import datetime
 from flask import (Flask, send_from_directory, request, jsonify,
                    session, redirect, render_template_string)
 
+import db
 import gm
 import crm
+import seed
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
@@ -24,6 +26,9 @@ PASSCODE = os.environ.get("QASALO_PASSCODE", "")
 OPEN_PATHS = {"/login", "/health"}
 WINDOW = 600  # seconds
 _fails = {}
+
+DASH_TTL = 15  # seconds: shared cache so many refreshes never hammer Neon
+_dash = {"at": 0.0, "data": None}
 
 
 def client_ip():
@@ -144,6 +149,60 @@ def index():
 @app.route("/health")
 def health():
     return {"status": "ok"}
+
+
+def _json(payload, status=200):
+    resp = jsonify(payload)
+    resp.status_code = status
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+@app.route("/api/dashboard")
+def dashboard():
+    """Home-screen tile data. state is 'ok', 'empty' or 'unavailable'; never demo figures."""
+    now = time.time()
+    if _dash["data"] and now - _dash["at"] < DASH_TTL:
+        return _json(_dash["data"])
+
+    if not db.enabled():
+        return _json({"state": "unavailable", "reason": "Database not connected",
+                      "tiles": None, "as_of": _utc_now()}, 503)
+    try:
+        seed.ensure_seeded()
+        s = db.dashboard_summary()
+    except Exception:
+        app.logger.exception("dashboard query failed")
+        return _json({"state": "unavailable", "reason": "Database unreachable",
+                      "tiles": None, "as_of": _utc_now()}, 503)
+
+    empty = s["properties_total"] == 0 and s["sellers_total"] == 0
+    data = {
+        "state": "empty" if empty else "ok",
+        "as_of": _utc_now(),
+        "tiles": {
+            "research": {
+                "value": s["properties_total"],
+                "researched_stage": s["researched"],
+            },
+            "seller_relations": {
+                "value": s["recent_responses"],
+                "window_days": 7,
+                "open_tasks": s["open_tasks"],
+                "overdue_tasks": s["overdue_tasks"],
+            },
+            "contracts": {
+                "value": s["under_contract"],
+                "awaiting_confirmation": s["awaiting_confirmation"],
+            },
+        },
+    }
+    _dash["at"], _dash["data"] = now, data
+    return _json(data)
 
 
 @app.route("/api/chat", methods=["POST"])
