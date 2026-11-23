@@ -1,5 +1,7 @@
 import os
 import datetime
+from contextlib import contextmanager
+
 import psycopg
 from psycopg.rows import dict_row
 
@@ -29,6 +31,44 @@ CREATE TABLE IF NOT EXISTS properties (
     owner_id TEXT REFERENCES sellers(id),
     asking INTEGER,
     updated DATE
+);
+
+CREATE TABLE IF NOT EXISTS activity (
+    id SERIAL PRIMARY KEY,
+    seller_id TEXT REFERENCES sellers(id),
+    property_id TEXT REFERENCES properties(id),
+    kind TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id SERIAL PRIMARY KEY,
+    seller_id TEXT REFERENCES sellers(id),
+    property_id TEXT REFERENCES properties(id),
+    title TEXT NOT NULL,
+    due DATE,
+    done BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id SERIAL PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    batch TEXT,
+    action TEXT NOT NULL,
+    target_table TEXT,
+    target_id TEXT,
+    old_value JSONB,
+    new_value JSONB,
+    summary TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pending_actions (
+    id TEXT PRIMARY KEY,
+    actions JSONB NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 """
 
@@ -63,6 +103,14 @@ def execute(sql, params=None):
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params or ())
+
+
+@contextmanager
+def tx():
+    """One transaction: commits if the block finishes, rolls back if it raises."""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            yield cur
 
 
 def init_db():
