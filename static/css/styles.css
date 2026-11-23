@@ -398,3 +398,88 @@ body {
   .demo-pill { display: none; }
   .stage { grid-template-columns: 95px 1fr 30px; }
 }
+
+/* ---------- Live department tiles ---------- */
+.live-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+.live-tag {
+  font-size: 0.68rem;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--navy-soft);
+  color: var(--navy-soft);
+}
+.live-tag[data-state="ok"] { border-color: #2e9b6a; color: #1d6b47; }
+.live-tag[data-state="error"] { border-color: #b3261e; color: #b3261e; }
+
+.live-tile {
+  background: var(--tile, var(--blue));
+  border: 1px solid rgba(255, 255, 255, 0.8);
+  border-radius: 18px;
+  padding: 14px 16px;
+  box-shadow: 0 6px 18px rgba(20, 32, 74, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.live-tile[data-tile="research"] { --tile: var(--blue); }
+.live-tile[data-tile="seller_relations"] { --tile: var(--lavender); }
+.live-tile[data-tile="contracts"] { --tile: var(--mint); }
+
+.live-top { display: flex; align-items: center; justify-content: space-between; }
+.live-name { font-weight: 700; font-size: 0.98rem; }
+.live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.85);
+}
+.live-status::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #8a93b5;
+}
+.live-tile[data-state="ok"] .live-status::before { background: #2e9b6a; }
+.live-tile[data-state="error"] .live-status::before { background: #b3261e; }
+.live-tile[data-state="loading"] .live-status::before {
+  animation: livePulse 1.2s ease-in-out infinite;
+}
+
+.live-value {
+  margin-top: 6px;
+  font-size: 2.4rem;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.live-label { font-size: 0.85rem; color: var(--navy-soft); }
+.live-detail { margin-top: 6px; min-height: 1.2em; font-size: 0.82rem; font-weight: 600; }
+.live-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 0.72rem;
+  color: var(--navy-soft);
+}
+.live-tile[data-state="loading"] .live-value { opacity: 0.4; }
+.live-tile[data-state="error"] .live-value { opacity: 0.45; }
+.live-note { margin: 10px 0 0; font-size: 0.82rem; color: #b3261e; }
+
+@keyframes livePulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) {
+  .live-tile[data-state="loading"] .live-status::before { animation: none; }
+}
+@media (min-width: 720px) {
+  .live-grid { grid-template-columns: repeat(3, 1fr); }
+}
