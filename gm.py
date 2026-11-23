@@ -23,14 +23,22 @@ INSTRUCTIONS = (
     "principal. Answer only from tool results and never invent records. The data is "
     "fictional sample data for now; say so if asked. "
     "You cannot change records directly. To add or change data, call the write tools "
-    "(add_seller, update_seller, update_property, record_note, create_task). They only "
-    "PREPARE changes: the system then shows the owner a Confirm card, and nothing is "
+    "(add_seller, update_seller, update_property, record_note, create_task, complete_task). "
+    "They only PREPARE changes: the system then shows the owner a Confirm card, and nothing is "
     "saved until the owner taps Confirm. After preparing, say briefly what you prepared "
     "and that it awaits confirmation. Never say a change is saved. If a seller owns "
     "several properties and the property is unclear, ask which one. Use search_sellers "
     "first if unsure which seller is meant, then pass seller_id. Convert dates like "
     "'Friday' to YYYY-MM-DD using today's date. Use get_history to recall past notes "
     "and tasks. "
+    "For open tasks, follow-ups, to-dos or overdue items, call list_tasks. A task is "
+    "overdue when its due date is before today. To mark a task done, first call list_tasks "
+    "to get its id, then call complete_task with that id. Never guess a task id; if "
+    "several tasks could match, ask which one. "
+    "For 'what needs my attention', 'daily briefing' or 'morning briefing', call "
+    "daily_briefing once and no other tool. Reply with a short briefing, most urgent "
+    "first, one plain line per item with its id and name, and the section totals. Skip "
+    "empty sections. If every section is empty, say nothing needs attention today. "
     "You cannot send mail, make calls, make offers, sign contracts or take payments; "
     "say those need the owner's approval and are not built yet. If a field is not "
     "stored, say it is not stored. "
@@ -212,6 +220,89 @@ def get_history(ctx, seller_id=None, seller_name=None, property_id=None):
     return {"notes": notes, "open_tasks": tasks}
 
 
+def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
+               seller_name=None, property_id=None):
+    """Open (not done) tasks with ids, soonest due first."""
+    if not db.enabled():
+        return {"error": "Tasks need the database, which is not connected."}
+    where, params = ["t.done = FALSE"], []
+    if overdue_only:
+        where.append("t.due IS NOT NULL AND t.due < CURRENT_DATE")
+    if due_by:
+        try:
+            datetime.date.fromisoformat(str(due_by)[:10])
+        except ValueError:
+            return {"error": "due_by must be YYYY-MM-DD."}
+        where.append("t.due IS NOT NULL AND t.due <= %s::date")
+        params.append(str(due_by)[:10])
+    if seller_id or seller_name:
+        s, err = crm.resolve_seller(seller_id, seller_name)
+        if err:
+            return {"error": err}
+        where.append("t.seller_id = %s")
+        params.append(s["id"])
+    if property_id:
+        where.append("t.property_id = %s")
+        params.append(str(property_id).upper())
+    clause = " WHERE " + " AND ".join(where)
+    total = db.query("SELECT COUNT(*) AS n FROM tasks t" + clause, params)[0]["n"]
+    rows = db.query(
+        "SELECT t.id, t.title, t.due, t.property_id, t.seller_id, s.name AS seller_name, "
+        "(t.due IS NOT NULL AND t.due < CURRENT_DATE) AS overdue "
+        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id"
+        + clause + " ORDER BY t.due NULLS LAST, t.id LIMIT 25",
+        params,
+    )
+    return {"total_open": total, "rows": rows}
+
+
+def _top(sql, params=None):
+    """Run a query that ends with COUNT(*) OVER() AS total; return {total, rows}."""
+    rows = db.query(sql, params)
+    total = rows[0]["total"] if rows else 0
+    for r in rows:
+        r.pop("total", None)
+    return {"total": total, "rows": rows}
+
+
+def daily_briefing(ctx):
+    """What needs the owner's attention today. Read-only; one call covers everything."""
+    if not db.enabled():
+        return {"error": "The briefing needs the database, which is not connected."}
+    overdue = _top(
+        "SELECT t.id, t.title, t.due, t.property_id, s.name AS seller_name, "
+        "COUNT(*) OVER() AS total "
+        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id "
+        "WHERE NOT t.done AND t.due < CURRENT_DATE ORDER BY t.due, t.id LIMIT 10")
+    due_today = _top(
+        "SELECT t.id, t.title, t.due, t.property_id, s.name AS seller_name, "
+        "COUNT(*) OVER() AS total "
+        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id "
+        "WHERE NOT t.done AND t.due = CURRENT_DATE ORDER BY t.id LIMIT 10")
+    no_followup = _top(
+        "SELECT s.id, s.name, s.last_response, s.note, COUNT(*) OVER() AS total "
+        "FROM sellers s "
+        "WHERE s.responded AND s.last_response >= CURRENT_DATE - 7 "
+        "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.seller_id = s.id AND NOT t.done) "
+        "ORDER BY s.last_response DESC LIMIT 10")
+    stale = _top(
+        "SELECT p.id, p.status, p.updated, s.name AS owner_name, COUNT(*) OVER() AS total "
+        "FROM properties p LEFT JOIN sellers s ON s.id = p.owner_id "
+        "WHERE p.status IN ('Negotiating', 'Under Contract') "
+        "AND (p.updated IS NULL OR p.updated < CURRENT_DATE - 7) "
+        "ORDER BY p.updated NULLS FIRST, p.id LIMIT 10")
+    awaiting = db.query(
+        "SELECT COUNT(*) AS n FROM pending_actions "
+        "WHERE status = 'pending' AND created_at > now() - interval '30 minutes'")[0]["n"]
+    return {
+        "overdue_tasks": overdue,
+        "due_today": due_today,
+        "responded_in_last_7_days_with_no_open_follow_up": no_followup,
+        "deals_with_no_update_in_7_days": stale,
+        "changes_awaiting_owner_confirmation": awaiting,
+    }
+
+
 # ---------- Tool registry ----------
 
 def _tool(name, desc, props, required=None):
@@ -230,6 +321,8 @@ TOOL_FUNCS = {
     "pipeline_summary": pipeline_summary,
     "show_contacts": show_contacts,
     "get_history": get_history,
+    "list_tasks": list_tasks,
+    "daily_briefing": daily_briefing,
 }
 for _kind in crm.BUILDERS:
     TOOL_FUNCS[_kind] = (lambda ctx, _k=_kind, **kw: crm.prepare(ctx, _k, **kw))
@@ -246,6 +339,16 @@ TOOLS = [
           {"seller_ids": {"type": "array", "items": STR}, "name": STR, "property_id": STR}),
     _tool("get_history", "Past notes and open tasks for a seller and/or property.",
           dict(SELLER_REF, property_id=STR)),
+    _tool("list_tasks",
+          "List open (not done) tasks with their ids, soonest due first. overdue_only = "
+          "due before today. due_by = due on or before this date (YYYY-MM-DD). Optionally "
+          "filter by seller or property.",
+          dict(SELLER_REF, property_id=STR, overdue_only={"type": "boolean"}, due_by=STR)),
+    _tool("daily_briefing",
+          "Everything needing the owner's attention today in one read-only call: overdue "
+          "tasks, tasks due today, sellers who responded in the last 7 days with no open "
+          "follow-up, Negotiating or Under Contract deals with no update in 7 days, and "
+          "changes awaiting confirmation.", {}),
     _tool("add_seller", "PREPARE adding a new seller (owner must confirm).",
           {"name": STR, "phone": STR, "email": STR, "mailing_address": STR, "note": STR},
           ["name"]),
@@ -259,6 +362,10 @@ TOOLS = [
                kind={"type": "string", "enum": crm.KINDS}), ["note"]),
     _tool("create_task", "PREPARE a follow-up task. due is YYYY-MM-DD.",
           dict(SELLER_REF, property_id=STR, title=STR, due=STR), ["title"]),
+    _tool("complete_task",
+          "PREPARE marking an open task complete (owner must confirm). task_id comes "
+          "from list_tasks; never guess it.",
+          {"task_id": {"type": "integer"}}, ["task_id"]),
 ]
 
 
