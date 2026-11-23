@@ -207,7 +207,12 @@ def dashboard():
     _dash["at"], _dash["data"] = now, data
     return _json(data)
 
-
+@app.after_request
+def drop_dashboard_cache(resp):
+    # A confirmed or cancelled change, or a new Confirm card, alters the tile numbers.
+    if request.method == "POST" and request.path in ("/api/confirm", "/api/chat"):
+        _dash["data"] = None
+    return resp
 @app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.get_json(silent=True) or {}
