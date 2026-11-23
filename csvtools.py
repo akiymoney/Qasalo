@@ -45,10 +45,14 @@ LABELS = {
     "dnc": "Do Not Contact flag",
 }
 
-PRIORITY = ["possible_dnc", "apn_no_county", "similar", "ragged", "no_owner",
-            "incomplete_address"]
+PRIORITY = ["confirmed_dnc", "possible_dnc_name", "possible_dnc_address",
+            "possible_dnc_ambiguous", "apn_no_county", "similar", "ragged",
+            "no_owner", "incomplete_address"]
 REASON_LABEL = {
-    "possible_dnc": "Possible Do Not Contact match",
+    "confirmed_dnc": "Confirmed Do Not Contact (name + address)",
+    "possible_dnc_name": "Possible Do Not Contact (name only)",
+    "possible_dnc_address": "Possible Do Not Contact (address only)",
+    "possible_dnc_ambiguous": "Possible Do Not Contact (ambiguous partial match)",
     "apn_no_county": "Parcel number but no county",
     "similar": "Similar to an earlier row",
     "ragged": "Wrong number of columns",
@@ -357,8 +361,15 @@ def _dnc_verdict(dnc, name, address):
     n, a = _loose(name), _loose(address)
     if n and a and (n, a) in dnc["pairs"]:
         return "match"
-    if (n and n in dnc["names"]) or (a and a in dnc["addrs"]):
-        return "possible"
+    name_hit = bool(n and n in dnc["names"])
+    addr_hit = bool(a and a in dnc["addrs"])
+    if name_hit and addr_hit:
+        # Name matches one DNC owner, address matches a different one
+        return "ambiguous"
+    if name_hit:
+        return "name_only"
+    if addr_hit:
+        return "address_only"
     return None
 
 
@@ -419,18 +430,31 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                 full = _full_address(street, city, state, zipc)
                 reasons = []
 
-                # 1) Do Not Contact, from the file's own column
+                # 1) Do Not Contact, from the file's own column (preserve existing behaviour)
                 if idx.get("dnc") is not None and g(cells, "dnc").casefold() in TRUTHY:
                     ex["dnc_file"] += 1
                     continue
-                # 2) Do Not Contact, from QASALO's owners (read-only)
+                # 2) Do Not Contact, from QASALO's owners (read-only).
+                # All Neon DNC outcomes are excluded from the cleaned file and
+                # written only to the review file with a distinct reason.
+                dnc_exclude = False
                 if dnc["active"]:
                     verdict = _dnc_verdict(dnc, name, full)
                     if verdict == "match":
+                        reasons.append(("confirmed_dnc", REASON_LABEL["confirmed_dnc"]))
+                        dnc_exclude = True
+                    elif verdict == "name_only":
+                        reasons.append(("possible_dnc_name", REASON_LABEL["possible_dnc_name"]))
+                        dnc_exclude = True
+                    elif verdict == "address_only":
+                        reasons.append(("possible_dnc_address", REASON_LABEL["possible_dnc_address"]))
+                        dnc_exclude = True
+                    elif verdict == "ambiguous":
+                        reasons.append(("possible_dnc_ambiguous",
+                                        REASON_LABEL["possible_dnc_ambiguous"]))
+                        dnc_exclude = True
+                    if dnc_exclude:
                         ex["dnc_neon"] += 1
-                        continue
-                    if verdict == "possible":
-                        reasons.append(("possible_dnc", REASON_LABEL["possible_dnc"]))
                 # 3) No mailing address
                 if idx.get("address") is not None and not street:
                     ex["missing_address"] += 1
@@ -448,13 +472,13 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                     if name and street:
                         kind = ("oa", _norm(name) + "|" + _norm(full), _loose(name) + "|" + _loose(full))
                 if kind:
-                    verdict, first_line = dup_check(kind[0], kind[1], kind[2], line)
-                    if verdict == "dup":
+                    v, first_line = dup_check(kind[0], kind[1], kind[2], line)
+                    if v == "dup":
                         ex["duplicates"] += 1
                         continue
-                    if verdict == "similar":
+                    if v == "similar":
                         reasons.append(("similar", "Similar to row %d (not removed)" % first_line))
-                # 5) Other things worth a look (the row is kept)
+                # 5) Other things worth a look (the row is kept unless DNC-excluded)
                 if ragged:
                     reasons.append(("ragged", REASON_LABEL["ragged"]))
                 if idx.get("owner") is not None and not name:
@@ -466,13 +490,20 @@ def run_clean(fid, meta, idx, file_county, use_neon):
 
                 out_cells = [_safe_cell(c) for c in cells]
                 if reasons:
-                    flagged += 1
+                    # Always write review rows when there is any reason.
                     primary = min((r[0] for r in reasons), key=PRIORITY.index)
                     breakdown[primary] = breakdown.get(primary, 0) + 1
                     wr.writerow([line, "; ".join(r[1] for r in reasons)] + out_cells)
+                    if dnc_exclude:
+                        # Neon DNC: review only; already counted in ex["dnc_neon"]
+                        pass
+                    else:
+                        # Non-DNC flagged rows stay in the cleaned file as before
+                        flagged += 1
+                        wc.writerow(out_cells)
                 else:
                     clean_n += 1
-                wc.writerow(out_cells)
+                    wc.writerow(out_cells)
     except Exception:
         for path in (out_clean, out_review):
             try:
@@ -481,7 +512,9 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                 pass
         raise
 
-    if flagged == 0:
+    # Keep the review file if any rows were written to it (DNC or other reasons).
+    # flagged only counts non-DNC review rows; breakdown covers all review reasons.
+    if not breakdown:
         try:
             os.remove(out_review)
         except OSError:
@@ -517,7 +550,7 @@ def run_clean(fid, meta, idx, file_county, use_neon):
         "file_county": file_county,
         "dnc": {"status": dnc["status"], "detail": dnc["detail"]},
         "rules_not_run": rules_not_run, "notes": notes,
-        "has_review_file": flagged > 0,
+        "has_review_file": bool(breakdown),
     }
     with open(_p("%s_%s.json" % (fid, run)), "w", encoding="utf-8") as fh:
         json.dump(report, fh)
