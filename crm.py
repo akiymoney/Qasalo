@@ -188,12 +188,33 @@ def b_create_task(title=None, due=None, seller_id=None, seller_name=None, proper
             "Create task \"%s\", due %s%s" % (title, when, (" (" + who + ")") if who else ""))
 
 
+def b_complete_task(task_id=None):
+    try:
+        tid = int(task_id)
+    except (TypeError, ValueError):
+        raise ValueError("Give the task id from the task list.")
+    rows = db.query(
+        "SELECT t.id, t.title, t.due, t.done, s.name AS seller_name "
+        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id WHERE t.id = %s", (tid,))
+    if not rows:
+        raise ValueError("No such task.")
+    t = rows[0]
+    if t["done"]:
+        raise ValueError("That task is already complete.")
+    bits = ["due " + t["due"] if t["due"] else "no due date"]
+    if t["seller_name"]:
+        bits.append(t["seller_name"])
+    return ({"type": "complete_task", "task_id": tid},
+            "Mark task #%d \"%s\" complete (%s)" % (tid, t["title"], ", ".join(bits)))
+
+
 BUILDERS = {
     "add_seller": b_add_seller,
     "update_seller": b_update_seller,
     "update_property": b_update_property,
     "record_note": b_record_note,
     "create_task": b_create_task,
+    "complete_task": b_complete_task,
 }
 
 
@@ -281,6 +302,15 @@ def _execute(cur, batch, a, summary):
                     "VALUES (%s,%s,%s,%s) RETURNING id",
                     (a["seller_id"], a["property_id"], a["title"], a["due"]))
         _audit(cur, batch, t, "tasks", cur.fetchone()["id"], None, a, summary)
+
+    elif t == "complete_task":
+        cur.execute("SELECT id, title, due, done FROM tasks WHERE id = %s FOR UPDATE",
+                    (a["task_id"],))
+        old = cur.fetchone()
+        if not old or old["done"]:
+            raise ValueError("That task is already complete or no longer exists.")
+        cur.execute("UPDATE tasks SET done = TRUE WHERE id = %s", (a["task_id"],))
+        _audit(cur, batch, t, "tasks", a["task_id"], dict(old), {"done": True}, summary)
 
     else:
         raise ValueError("Unknown action.")
