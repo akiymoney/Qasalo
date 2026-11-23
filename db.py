@@ -72,6 +72,23 @@ CREATE TABLE IF NOT EXISTS pending_actions (
 );
 """
 
+# One query, one connection: every home-screen tile count comes from here.
+DASHBOARD_SQL = """
+SELECT
+    (SELECT COUNT(*) FROM properties) AS properties_total,
+    (SELECT COUNT(*) FROM properties WHERE status = 'Researched') AS researched,
+    (SELECT COUNT(*) FROM sellers) AS sellers_total,
+    (SELECT COUNT(*) FROM sellers
+        WHERE responded AND last_response >= CURRENT_DATE - 7) AS recent_responses,
+    (SELECT COUNT(*) FROM tasks WHERE NOT done) AS open_tasks,
+    (SELECT COUNT(*) FROM tasks
+        WHERE NOT done AND due IS NOT NULL AND due < CURRENT_DATE) AS overdue_tasks,
+    (SELECT COUNT(*) FROM properties WHERE status = 'Under Contract') AS under_contract,
+    (SELECT COUNT(*) FROM pending_actions
+        WHERE status = 'pending'
+          AND created_at > now() - interval '30 minutes') AS awaiting_confirmation
+"""
+
 
 def enabled():
     return bool(DATABASE_URL)
@@ -117,3 +134,8 @@ def init_db():
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(SCHEMA)
+
+
+def dashboard_summary():
+    """All home-screen tile counts in a single round trip (read-only)."""
+    return query(DASHBOARD_SQL)[0]
