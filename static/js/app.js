@@ -4,17 +4,6 @@
 (function () {
   const $ = (id) => document.getElementById(id);
 
-  // ---------- Pipeline ----------
-  const maxCount = Math.max(...PIPELINE.map((p) => p.count));
-  $("pipeline").innerHTML = PIPELINE.map(
-    (p) => `
-    <div class="stage">
-      <span class="stage-label">${p.label}</span>
-      <div class="bar"><span style="width:${(p.count / maxCount) * 100}%;background:${p.color}"></span></div>
-      <span class="stage-count">${p.count}</span>
-    </div>`
-  ).join("");
-
   // ---------- Shortcuts ----------
   $("shortcuts").innerHTML = SHORTCUTS.map(
     (s) => `
