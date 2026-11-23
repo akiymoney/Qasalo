@@ -10,6 +10,7 @@ from flask import (Flask, send_from_directory, request, jsonify,
 import db
 import gm
 import crm
+import csvtools
 import seed
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -139,6 +140,7 @@ def logout():
 
 
 app.register_blueprint(crm.bp)
+csvtools.init_app(app)  # CSV upload, cleaning and download routes
 
 
 @app.route("/")
