@@ -1,0 +1,313 @@
+# QASALO: CRM writes. Qalo only PREPARES changes. The owner confirms, then the
+# server validates and writes them to Neon with an audit trail.
+import re
+import json
+import secrets
+import datetime
+
+from flask import Blueprint, jsonify, request
+from psycopg.types.json import Jsonb
+
+import db
+
+bp = Blueprint("crm", __name__)
+
+STAGES = ["Researched", "Contacted", "Negotiating", "Under Contract", "Listed", "Sold"]
+KINDS = ["call", "email", "visit", "note"]
+SELLER_FIELDS = {"phone", "email", "mailing_address", "note"}
+PROPERTY_FIELDS = {"status", "asking"}
+
+PHONE_RE = re.compile(r"^[0-9+().\-\s]{7,25}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+# ---------- helpers ----------
+
+def _text(v, limit, label, required=False):
+    v = (v or "").strip()
+    if required and not v:
+        raise ValueError(label + " is required.")
+    if len(v) > limit:
+        raise ValueError(label + " is too long.")
+    return v or None
+
+
+def _phone(v):
+    v = _text(v, 25, "Phone")
+    if v and not PHONE_RE.match(v):
+        raise ValueError("That phone number looks invalid.")
+    return v
+
+
+def _email(v):
+    v = _text(v, 120, "Email")
+    if v and not EMAIL_RE.match(v):
+        raise ValueError("That email looks invalid.")
+    return v
+
+
+def resolve_seller(seller_id=None, seller_name=None):
+    if seller_id:
+        rows = db.query("SELECT id, name FROM sellers WHERE id = %s", (str(seller_id).upper(),))
+    elif seller_name:
+        rows = db.query("SELECT id, name FROM sellers WHERE name ILIKE %s",
+                        ("%" + seller_name.strip() + "%",))
+    else:
+        return None, "Specify a seller by id or name."
+    if len(rows) == 1:
+        return rows[0], None
+    if not rows:
+        return None, "No matching seller found."
+    return None, "More than one seller matches: " + ", ".join(
+        "%s %s" % (r["id"], r["name"]) for r in rows[:5])
+
+
+def resolve_property(property_id):
+    rows = db.query("SELECT id, status, asking, owner_id FROM properties WHERE id = %s",
+                    (str(property_id).upper(),))
+    return rows[0] if rows else None
+
+
+# ---------- builders: validate and describe a change (nothing is written) ----------
+
+def b_add_seller(name=None, phone=None, email=None, mailing_address=None, note=None):
+    name = _text(name, 120, "Name", True)
+    dup = db.query("SELECT id FROM sellers WHERE LOWER(name) = LOWER(%s)", (name,))
+    if dup:
+        raise ValueError("%s already exists as %s. Update that seller instead." % (name, dup[0]["id"]))
+    a = {"type": "add_seller", "name": name, "phone": _phone(phone), "email": _email(email),
+         "mailing_address": _text(mailing_address, 200, "Address"), "note": _text(note, 500, "Note")}
+    bits = [x for x in (a["phone"], a["email"], a["mailing_address"]) if x]
+    return a, "Add new seller %s%s" % (name, (" (" + "; ".join(bits) + ")") if bits else "")
+
+
+def b_update_seller(seller_id=None, seller_name=None, phone=None, email=None,
+                    mailing_address=None, note=None):
+    s, err = resolve_seller(seller_id, seller_name)
+    if err:
+        raise ValueError(err)
+    fields = {}
+    if phone is not None:
+        fields["phone"] = _phone(phone)
+    if email is not None:
+        fields["email"] = _email(email)
+    if mailing_address is not None:
+        fields["mailing_address"] = _text(mailing_address, 200, "Address")
+    if note is not None:
+        fields["note"] = _text(note, 500, "Note")
+    if not fields:
+        raise ValueError("Nothing to update.")
+    old = db.query("SELECT " + ", ".join(fields) + " FROM sellers WHERE id = %s", (s["id"],))[0]
+    parts = ["%s: %s \u2192 %s" % (k, old[k] or "empty", v or "empty") for k, v in fields.items()]
+    return ({"type": "update_seller", "seller_id": s["id"], "fields": fields},
+            "Update %s (%s): %s" % (s["name"], s["id"], "; ".join(parts)))
+
+
+def b_update_property(property_id=None, status=None, asking=None):
+    p = resolve_property(property_id or "")
+    if not p:
+        raise ValueError("No such property.")
+    fields = {}
+    if status is not None:
+        match = [s for s in STAGES if s.lower() == str(status).strip().lower()]
+        if not match:
+            raise ValueError("Status must be one of: " + ", ".join(STAGES))
+        fields["status"] = match[0]
+    if asking is not None:
+        try:
+            val = int(round(float(asking)))
+        except (TypeError, ValueError):
+            raise ValueError("Asking price must be a number.")
+        if val < 0 or val > 100000000:
+            raise ValueError("Asking price is out of range.")
+        fields["asking"] = val
+    if not fields:
+        raise ValueError("Nothing to update.")
+    parts = []
+    if "status" in fields:
+        parts.append("status %s \u2192 %s" % (p["status"], fields["status"]))
+    if "asking" in fields:
+        old = "${:,}".format(p["asking"]) if p["asking"] is not None else "empty"
+        parts.append("asking %s \u2192 ${:,}".format(fields["asking"]) % old)
+    return ({"type": "update_property", "property_id": p["id"], "fields": fields},
+            "Update %s: %s" % (p["id"], "; ".join(parts)))
+
+
+def b_record_note(note=None, seller_id=None, seller_name=None, property_id=None, kind="note"):
+    note = _text(note, 1000, "Note", True)
+    kind = (kind or "note").lower()
+    if kind not in KINDS:
+        raise ValueError("Kind must be one of: " + ", ".join(KINDS))
+    sid, who, pid = None, None, None
+    if seller_id or seller_name:
+        s, err = resolve_seller(seller_id, seller_name)
+        if err:
+            raise ValueError(err)
+        sid, who = s["id"], s["name"]
+    if property_id:
+        p = resolve_property(property_id)
+        if not p:
+            raise ValueError("No such property.")
+        pid = p["id"]
+        if not sid and p["owner_id"]:
+            s, _ = resolve_seller(p["owner_id"])
+            if s:
+                sid, who = s["id"], s["name"]
+    if not sid and not pid:
+        raise ValueError("Say which seller or property this note is about.")
+    short = note if len(note) <= 90 else note[:87] + "..."
+    return ({"type": "record_note", "seller_id": sid, "property_id": pid, "kind": kind, "note": note},
+            "Record %s%s%s: \"%s\"" % (kind, (" with " + who) if who else "",
+                                      (" re " + pid) if pid else "", short))
+
+
+def b_create_task(title=None, due=None, seller_id=None, seller_name=None, property_id=None):
+    title = _text(title, 200, "Title", True)
+    due_d = None
+    if due:
+        try:
+            due_d = datetime.date.fromisoformat(str(due)[:10])
+        except ValueError:
+            raise ValueError("Due date must be YYYY-MM-DD.")
+        if due_d < datetime.date.today() - datetime.timedelta(days=1):
+            raise ValueError("That due date is in the past.")
+    sid, who, pid = None, None, None
+    if seller_id or seller_name:
+        s, err = resolve_seller(seller_id, seller_name)
+        if err:
+            raise ValueError(err)
+        sid, who = s["id"], s["name"]
+    if property_id:
+        p = resolve_property(property_id)
+        if not p:
+            raise ValueError("No such property.")
+        pid = p["id"]
+    when = due_d.strftime("%a %Y-%m-%d") if due_d else "no due date"
+    return ({"type": "create_task", "title": title, "due": due_d.isoformat() if due_d else None,
+             "seller_id": sid, "property_id": pid},
+            "Create task \"%s\", due %s%s" % (title, when, (" (" + who + ")") if who else ""))
+
+
+BUILDERS = {
+    "add_seller": b_add_seller,
+    "update_seller": b_update_seller,
+    "update_property": b_update_property,
+    "record_note": b_record_note,
+    "create_task": b_create_task,
+}
+
+
+def prepare(ctx, kind, **kw):
+    """Called by Qalo's tools. Validates and queues; never writes."""
+    if not db.enabled():
+        return {"error": "The database is not connected."}
+    try:
+        action, summary = BUILDERS[kind](**kw)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except TypeError:
+        return {"error": "Invalid arguments for " + kind + "."}
+    ctx["pending"].append({"action": action, "summary": summary})
+    return {"status": "awaiting_owner_confirmation", "will_do": summary}
+
+
+def store_pending(pending):
+    token = secrets.token_urlsafe(9)
+    db.execute("INSERT INTO pending_actions (id, actions) VALUES (%s, %s)",
+               (token, Jsonb(pending)))
+    return {"type": "confirm", "id": token, "lines": [p["summary"] for p in pending]}
+
+
+# ---------- execution (after the owner confirms) ----------
+
+def _j(v):
+    return None if v is None else Jsonb(v, dumps=lambda o: json.dumps(o, default=str))
+
+
+def _audit(cur, batch, action, table, target, old, new, summary):
+    cur.execute(
+        "INSERT INTO audit_log (batch, action, target_table, target_id, old_value, new_value, summary) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+        (batch, action, table, str(target), _j(old), _j(new), summary))
+
+
+def _execute(cur, batch, a, summary):
+    t = a["type"]
+    if t == "add_seller":
+        cur.execute("SELECT COALESCE(MAX(SUBSTRING(id FROM 2)::int), 0) + 1 AS n "
+                    "FROM sellers WHERE id ~ '^S[0-9]+$'")
+        sid = "S%02d" % cur.fetchone()["n"]
+        cur.execute(
+            "INSERT INTO sellers (id, name, phone, email, mailing_address, responded, note, added) "
+            "VALUES (%s,%s,%s,%s,%s,FALSE,%s,CURRENT_DATE)",
+            (sid, a["name"], a["phone"], a["email"], a["mailing_address"], a["note"]))
+        _audit(cur, batch, t, "sellers", sid, None, a, summary)
+
+    elif t == "update_seller":
+        cols = a["fields"]
+        if not set(cols) <= SELLER_FIELDS:
+            raise ValueError("Blocked field.")
+        cur.execute("SELECT " + ", ".join(cols) + " FROM sellers WHERE id = %s", (a["seller_id"],))
+        old = cur.fetchone()
+        if not old:
+            raise ValueError("Seller no longer exists.")
+        sets = ", ".join("%s = %%s" % c for c in cols)
+        cur.execute("UPDATE sellers SET " + sets + " WHERE id = %s",
+                    list(cols.values()) + [a["seller_id"]])
+        _audit(cur, batch, t, "sellers", a["seller_id"], dict(old), cols, summary)
+
+    elif t == "update_property":
+        cols = a["fields"]
+        if not set(cols) <= PROPERTY_FIELDS:
+            raise ValueError("Blocked field.")
+        cur.execute("SELECT " + ", ".join(cols) + ", updated FROM properties WHERE id = %s",
+                    (a["property_id"],))
+        old = cur.fetchone()
+        if not old:
+            raise ValueError("Property no longer exists.")
+        sets = ", ".join("%s = %%s" % c for c in cols)
+        cur.execute("UPDATE properties SET " + sets + ", updated = CURRENT_DATE WHERE id = %s",
+                    list(cols.values()) + [a["property_id"]])
+        _audit(cur, batch, t, "properties", a["property_id"], dict(old), cols, summary)
+
+    elif t == "record_note":
+        cur.execute("INSERT INTO activity (seller_id, property_id, kind, note) "
+                    "VALUES (%s,%s,%s,%s) RETURNING id",
+                    (a["seller_id"], a["property_id"], a["kind"], a["note"]))
+        _audit(cur, batch, t, "activity", cur.fetchone()["id"], None, a, summary)
+
+    elif t == "create_task":
+        cur.execute("INSERT INTO tasks (seller_id, property_id, title, due) "
+                    "VALUES (%s,%s,%s,%s) RETURNING id",
+                    (a["seller_id"], a["property_id"], a["title"], a["due"]))
+        _audit(cur, batch, t, "tasks", cur.fetchone()["id"], None, a, summary)
+
+    else:
+        raise ValueError("Unknown action.")
+
+
+@bp.route("/api/confirm", methods=["POST"])
+def confirm():
+    data = request.get_json(silent=True) or {}
+    token = str(data.get("id") or "")
+    decision = data.get("decision")
+    if decision not in ("confirm", "cancel"):
+        return jsonify({"message": "Invalid request."}), 400
+    status = "confirmed" if decision == "confirm" else "cancelled"
+    rows = db.query(
+        "UPDATE pending_actions SET status = %s WHERE id = %s AND status = 'pending' "
+        "AND created_at > now() - interval '30 minutes' RETURNING actions",
+        (status, token))
+    if not rows:
+        return jsonify({"message": "That request already ran, was cancelled, or expired."}), 409
+    if decision == "cancel":
+        return jsonify({"message": "Cancelled. Nothing was changed."})
+    try:
+        with db.tx() as cur:
+            for item in rows[0]["actions"]:
+                _execute(cur, token, item["action"], item["summary"])
+    except Exception as exc:
+        db.execute("UPDATE pending_actions SET status = 'failed' WHERE id = %s", (token,))
+        return jsonify({"message": "Nothing was changed: " + str(exc)[:160]}), 500
+    done = "; ".join(i["summary"] for i in rows[0]["actions"])
+    return jsonify({"message": "Saved. " + done})
