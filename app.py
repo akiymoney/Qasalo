@@ -1,8 +1,135 @@
-from flask import Flask, send_from_directory, request, jsonify
+import os
+import hmac
+import time
+import secrets
+import datetime
+
+from flask import (Flask, send_from_directory, request, jsonify,
+                   session, redirect, render_template_string)
 
 import gm
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    PERMANENT_SESSION_LIFETIME=datetime.timedelta(days=14),
+    SEND_FILE_MAX_AGE_DEFAULT=0,  # always revalidate, so updates show without a hard refresh
+)
+
+PASSCODE = os.environ.get("QASALO_PASSCODE", "")
+OPEN_PATHS = {"/login", "/health"}
+WINDOW = 600  # seconds
+_fails = {}
+
+
+def client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() if fwd else request.remote_addr) or "?"
+
+
+def _recent(key):
+    now = time.time()
+    _fails[key] = [t for t in _fails.get(key, []) if now - t < WINDOW]
+    return _fails[key]
+
+
+def locked(ip):
+    return len(_recent(ip)) >= 5 or len(_recent("*")) >= 20
+
+
+def record_fail(ip):
+    now = time.time()
+    _recent(ip).append(now)
+    _recent("*").append(now)
+
+
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>QASALO | Log in</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center;
+    justify-content: center; padding: 20px;
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+    color: #14204a;
+    background: linear-gradient(160deg, #bfe9ff 0%, #c9f2dc 55%, #6fcfb4 100%);
+  }
+  .card {
+    width: 100%; max-width: 380px; padding: 28px 24px; text-align: center;
+    background: rgba(255,255,255,0.65); border: 1px solid rgba(255,255,255,0.8);
+    border-radius: 22px; box-shadow: 0 8px 28px rgba(20,32,74,0.15);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  }
+  h1 { margin: 0; font-size: 1.4rem; letter-spacing: 0.28em; }
+  p { margin: 4px 0 20px; font-size: 0.8rem; color: #4a5680; letter-spacing: 0.06em; }
+  input {
+    width: 100%; font: inherit; padding: 12px 16px; border-radius: 999px;
+    border: 1px solid rgba(20,32,74,0.2); background: #fff; margin-bottom: 12px;
+  }
+  button {
+    width: 100%; font: inherit; font-weight: 600; color: #fff; border: 0;
+    padding: 12px; border-radius: 999px; cursor: pointer;
+    background: linear-gradient(135deg, #3b6fe0, #6b4fd8);
+  }
+  .err { color: #b3261e; font-size: 0.85rem; margin: 0 0 12px; letter-spacing: 0; }
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="/login">
+    <h1>QASALO</h1>
+    <p>Real Estate Intelligence</p>
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <input type="password" name="passcode" placeholder="Passcode"
+           autocomplete="current-password" autofocus required>
+    <button type="submit">Log in</button>
+  </form>
+</body>
+</html>"""
+
+
+@app.before_request
+def guard():
+    if request.path in OPEN_PATHS or session.get("ok"):
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"reply": "Your session expired. Reload the page and log in.",
+                        "cards": []}), 401
+    return redirect("/login")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = ""
+    if not PASSCODE:
+        error = "Login is not configured. Add QASALO_PASSCODE in Render."
+    elif request.method == "POST":
+        ip = client_ip()
+        if locked(ip):
+            error = "Too many attempts. Try again in 10 minutes."
+        else:
+            given = request.form.get("passcode") or ""
+            if hmac.compare_digest(given.encode(), PASSCODE.encode()):
+                session.clear()
+                session["ok"] = True
+                session.permanent = True
+                return redirect("/")
+            record_fail(ip)
+            error = "Incorrect passcode."
+    return render_template_string(LOGIN_HTML, error=error)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
 
 
 @app.route("/")
