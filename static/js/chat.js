@@ -1,4 +1,4 @@
-// QASALO: live GM chat with contact cards
+// QASALO: live chat with Qalo, with contact cards
 (function () {
   const body = document.getElementById("chat-body");
   const input = document.getElementById("chat-text");
@@ -8,7 +8,7 @@
 
   input.disabled = false;
   sendBtn.disabled = false;
-  input.placeholder = "Ask the GM about the sample records...";
+  input.placeholder = "Ask Qalo about the sample records...";
   body.innerHTML = "";
 
   function add(role, text) {
@@ -68,7 +68,7 @@
     body.appendChild(card);
   }
 
-  add("assistant", "Hi, I'm the QASALO GM. I search fictional sample records only. Try: \"How many properties are under contract?\" or \"Show me Priya's contact info.\"");
+  add("assistant", "Hi, I'm Qalo, the QASALO General Manager. I search fictional sample records only. Try: \"Any new sellers?\" or \"Show me Priya's contact info.\"");
 
   async function send() {
     const text = input.value.trim();
