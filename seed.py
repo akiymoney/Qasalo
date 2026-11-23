@@ -1,0 +1,46 @@
+import db
+from sample_data import PROPERTIES, SELLERS
+
+# Fictional contact details (555-01xx numbers and example.com emails are reserved for fiction)
+CONTACTS = {
+    "S01": ("555-0101", "contact@alderridge.example.com", "14 Quarry Lane, Tucson, AZ 85701"),
+    "S02": ("555-0102", "dana.whitfield@example.com", "88 Mesa Court, Flagstaff, AZ 86001"),
+    "S03": ("555-0103", "m.oyelaran@example.com", "301 Harbor Street, Tampa, FL 33602"),
+    "S04": ("555-0104", "lena.castellano@example.com", "9 Olive Grove Road, Austin, TX 78701"),
+    "S05": ("555-0105", "tom.brightwater@example.com", "52 Canyon View Drive, Santa Fe, NM 87501"),
+    "S06": ("555-0106", "priya.n@example.com", "710 Lakeshore Avenue, Orlando, FL 32801"),
+    "S07": ("555-0107", "eli.hartmann@example.com", "26 Prairie Wind Way, Amarillo, TX 79101"),
+    "S08": ("555-0108", "rosa.dp@example.com", "403 Desert Rose Blvd, Las Cruces, NM 88001"),
+    "S09": ("555-0109", "gus.lindqvist@example.com", "17 Birch Hollow, Albuquerque, NM 87101"),
+    "S10": ("555-0110", "mei.okafor@example.com", "65 Sunrise Terrace, Phoenix, AZ 85001"),
+}
+
+_done = False
+
+
+def ensure_seeded():
+    """Create tables and load fictional records if the database is empty."""
+    global _done
+    if _done or not db.enabled():
+        return
+    db.init_db()
+    rows = db.query("SELECT COUNT(*) AS n FROM sellers")
+    if rows and rows[0]["n"] == 0:
+        for s in SELLERS:
+            phone, email, addr = CONTACTS[s["id"]]
+            db.execute(
+                "INSERT INTO sellers (id, name, phone, email, mailing_address, "
+                "responded, last_response, note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT (id) DO NOTHING",
+                (s["id"], s["name"], phone, email, addr,
+                 s["responded"], s["last_response"], s["note"]),
+            )
+        for p in PROPERTIES:
+            db.execute(
+                "INSERT INTO properties (id, apn, county, state, acres, status, "
+                "owner_id, asking, updated) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT (id) DO NOTHING",
+                (p["id"], p["apn"], p["county"], p["state"], p["acres"],
+                 p["status"], p["owner"], p["asking"], p["updated"]),
+            )
+    _done = True
