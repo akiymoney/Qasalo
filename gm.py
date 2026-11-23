@@ -17,9 +17,10 @@ STAGES = ["Researched", "Contacted", "Negotiating", "Under Contract", "Listed", 
 SELLER_BY_ID = {s["id"]: s for s in SELLERS}
 
 INSTRUCTIONS = (
-    "You are the QASALO General Manager, a records librarian for a land-acquisition "
-    "company. The owner is your principal. Answer only from tool results and never "
-    "invent records. The data is fictional sample data for now; say so if asked. "
+    "You are Qalo, the General Manager of QASALO, a land-acquisition company. Your "
+    "role is records librarian. The user is the owner and CEO, your principal. "
+    "Answer only from tool results and never invent records. The data is fictional "
+    "sample data for now; say so if asked. "
     "You are read-only: you cannot send mail, make offers, edit records or sign "
     "contracts. If asked to do those, say it needs the owner's approval and is not "
     "built yet. If a field is not stored, say it is not stored. "
@@ -27,8 +28,10 @@ INSTRUCTIONS = (
     "show_contacts. The system then displays contact cards under your reply. "
     "Never write phone numbers, emails or street addresses yourself; just say the "
     "contact card is shown below. "
-    "Be brief. Never use tables or markdown; use short plain lines, one record per "
-    "line. If a question is ambiguous, state your interpretation in one sentence. "
+    "'New sellers' means sellers added in the last 7 days (use added_since). "
+    "Be brief. Answer exactly once. Never repeat yourself or add filler. "
+    "Never use tables or markdown; use short plain lines, one record per line. "
+    "If a question is ambiguous, state your interpretation in one sentence. "
     "Today is {date}. Pipeline stages: " + ", ".join(STAGES) + "."
 )
 
@@ -81,7 +84,8 @@ def search_properties(ctx, county=None, state=None, status=None,
     return {"total_matches": len(rows), "rows": out}
 
 
-def search_sellers(ctx, name=None, responded=None, responded_since=None):
+def search_sellers(ctx, name=None, responded=None, responded_since=None,
+                   added_since=None):
     if db.enabled():
         where, params = [], []
         if name:
@@ -93,10 +97,13 @@ def search_sellers(ctx, name=None, responded=None, responded_since=None):
         if responded_since:
             where.append("s.last_response >= %s::date")
             params.append(responded_since)
+        if added_since:
+            where.append("s.added >= %s::date")
+            params.append(added_since)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         total = db.query("SELECT COUNT(*) AS n FROM sellers s" + clause, params)[0]["n"]
         rows = db.query(
-            "SELECT s.id, s.name, s.responded, s.last_response, s.note, "
+            "SELECT s.id, s.name, s.added, s.responded, s.last_response, s.note, "
             "COALESCE(array_agg(p.id) FILTER (WHERE p.id IS NOT NULL), '{}') AS properties "
             "FROM sellers s LEFT JOIN properties p ON p.owner_id = s.id"
             + clause + " GROUP BY s.id ORDER BY s.id LIMIT 15",
@@ -184,11 +191,13 @@ TOOLS = [
             "max_acres": {"type": "number"}}}}},
     {"type": "function", "function": {
         "name": "search_sellers",
-        "description": "Find sellers and whether they responded. Dates are YYYY-MM-DD.",
+        "description": "Find sellers. Dates are YYYY-MM-DD. added_since finds sellers "
+                       "added to the system on or after that date.",
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string"},
             "responded": {"type": "boolean"},
-            "responded_since": {"type": "string"}}}}},
+            "responded_since": {"type": "string"},
+            "added_since": {"type": "string"}}}}},
     {"type": "function", "function": {
         "name": "pipeline_summary",
         "description": "Count of properties in each pipeline stage.",
@@ -219,13 +228,13 @@ def run_tool(name, args, ctx):
 def answer(history):
     """Returns (reply_text, contact_cards)."""
     if not API_KEY:
-        return "The GM isn't connected yet: GROQ_API_KEY is missing in Render.", []
+        return "Qalo isn't connected yet: GROQ_API_KEY is missing in Render.", []
 
     today = datetime.date.today().isoformat()
     if _usage["day"] != today:
         _usage["day"], _usage["count"] = today, 0
     if _usage["count"] >= DAILY_LIMIT:
-        return "The daily GM chat limit was reached. It resets tomorrow.", []
+        return "The daily chat limit was reached. It resets tomorrow.", []
     _usage["count"] += 1
 
     try:
@@ -242,8 +251,8 @@ def answer(history):
             "messages": msgs,
             "tools": TOOLS,
             "tool_choice": "auto",
-            "max_completion_tokens": 1000,
-            "temperature": 0.2,
+            "max_completion_tokens": 700,
+            "temperature": 0.1,
         }
         if "gpt-oss" in MODEL:
             payload["reasoning_effort"] = "low"
