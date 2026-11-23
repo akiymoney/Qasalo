@@ -23,11 +23,33 @@ ADDED = {
     "S10": "2026-11-22",
 }
 
+# Blueprint v0.2 foundation backfill. Safe to run any number of times:
+# every statement only fills gaps and never overwrites or re-inserts.
+BACKFILL_SQL = """
+INSERT INTO counties (name, state, research_status)
+SELECT DISTINCT county, state, 'Candidate'
+  FROM properties
+ WHERE county IS NOT NULL AND state IS NOT NULL
+ON CONFLICT (name, state) DO NOTHING;
+
+UPDATE properties p
+   SET county_id = c.id
+  FROM counties c
+ WHERE p.county_id IS NULL AND c.name = p.county AND c.state = p.state;
+
+INSERT INTO ownership_records (owner_id, parcel_id, share_pct, start_date, source)
+SELECT p.owner_id, p.id, 100, COALESCE(p.updated, CURRENT_DATE), 'legacy_migration'
+  FROM properties p
+ WHERE p.owner_id IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM ownership_records o
+                    WHERE o.parcel_id = p.id AND o.owner_id = p.owner_id);
+"""
+
 _done = False
 
 
 def ensure_seeded():
-    """Create tables, load fictional records if empty, backfill 'added' dates."""
+    """Create tables, load fictional records if empty, backfill foundation data."""
     global _done
     if _done or not db.enabled():
         return
@@ -38,19 +60,23 @@ def ensure_seeded():
             phone, email, addr = CONTACTS[s["id"]]
             db.execute(
                 "INSERT INTO sellers (id, name, phone, email, mailing_address, "
-                "responded, last_response, note, added) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING",
+                "responded, last_response, note, added, entity_type, relationship_status) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (id) DO NOTHING",
                 (s["id"], s["name"], phone, email, addr,
-                 s["responded"], s["last_response"], s["note"], ADDED[s["id"]]),
+                 s["responded"], s["last_response"], s["note"], ADDED[s["id"]],
+                 "llc" if "Holdings" in s["name"] else "individual",
+                 "Responded" if s["responded"] else "Listed"),
             )
         for p in PROPERTIES:
             db.execute(
                 "INSERT INTO properties (id, apn, county, state, acres, status, "
-                "owner_id, asking, updated) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "owner_id, asking, updated, qualification_status) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                 "ON CONFLICT (id) DO NOTHING",
                 (p["id"], p["apn"], p["county"], p["state"], p["acres"],
-                 p["status"], p["owner"], p["asking"], p["updated"]),
+                 p["status"], p["owner"], p["asking"], p["updated"], "Qualified"),
             )
     for sid, d in ADDED.items():
         db.execute("UPDATE sellers SET added = %s WHERE id = %s AND added IS NULL", (d, sid))
+    db.execute(BACKFILL_SQL)
     _done = True
