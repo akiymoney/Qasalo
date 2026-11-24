@@ -45,7 +45,7 @@ const tick = () => new Promise(r => setTimeout(r, 5));
   const attach = wrap.children.find(c => c.attrs["aria-label"] === "Upload a CSV to clean");
   const fileInput = wrap.children.find(c => c.type === "file");
   ok("paperclip button added before the text box", attach && wrap.children.indexOf(attach) < wrap.children.indexOf(input));
-  ok("hidden file input accepts csv", fileInput && /csv/.test(fileInput.accept) && fileInput.style.display === "none");
+  ok("hidden file input has no accept filter (server validates the extension)", fileInput && !fileInput.accept && fileInput.style.display === "none");
   fileInput.files = [{ name: "county.csv", size: 1000 }];
   (fileInput.listeners.change || []).forEach(f => f());
   await tick();
