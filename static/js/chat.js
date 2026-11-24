@@ -6,10 +6,173 @@
   const history = [];
   let busy = false;
 
+  // ---- TEMPORARY upload diagnostics -------------------------------------------------
+  // Records the browser-side event sequence only. Never stores file contents, headers,
+  // rows, cell values or response bodies. Remove once the upload issue is understood.
+  function errInfo(e) {
+    try {
+      return { name: String((e && e.name) || "Error").slice(0, 40),
+               msg: String((e && e.message) || e || "").slice(0, 120) };
+    } catch (x) { return { name: "Error", msg: "" }; }
+  }
+
+  function fileInfo(f) {
+    const out = { name: "", size: null, type: "", lastModified: null };
+    try {
+      out.name = String(f.name || "").slice(0, 80);
+      out.size = f.size;
+      out.type = String(f.type || "");
+      out.lastModified = f.lastModified ? new Date(f.lastModified).toISOString() : null;
+    } catch (e) { /* keep defaults */ }
+    return out;
+  }
+
+  const diag = (function () {
+    const KEY = "qasalo_diag_v1", MAX = 300;
+    let events = [], seq = 0, store = null, onChange = null;
+    try { store = window.sessionStorage || null; } catch (e) { store = null; }
+    try {
+      const raw = store ? store.getItem(KEY) : null;
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        events = parsed.slice(-MAX);
+        seq = events.length ? (Number(events[events.length - 1].n) || events.length) : 0;
+      }
+    } catch (e) { events = []; seq = 0; }
+    function save() {
+      try { if (store) store.setItem(KEY, JSON.stringify(events)); } catch (e) { /* blocked or full */ }
+    }
+    function log(name, data) {
+      try {
+        seq += 1;
+        events.push({ n: seq, t: new Date().toISOString(), e: name, d: data || {} });
+        if (events.length > MAX) events = events.slice(-MAX);
+        save();
+        if (onChange) onChange();
+      } catch (e) { /* diagnostics must never break the app */ }
+    }
+    function text() {
+      return events.map(function (v) {
+        const keys = v.d ? Object.keys(v.d) : [];
+        return "#" + v.n + " " + v.t + " " + v.e + (keys.length ? " " + JSON.stringify(v.d) : "");
+      }).join("\n");
+    }
+    function clear() { events = []; save(); if (onChange) onChange(); }
+    return { log: log, text: text, clear: clear,
+             count: function () { return events.length; },
+             all: function () { return events.slice(); },
+             setOnChange: function (f) { onChange = f; } };
+  })();
+
+  (function watchLifecycle() {
+    function on(target, type, fn) {
+      try { if (target && typeof target.addEventListener === "function") target.addEventListener(type, fn); }
+      catch (e) { /* ignore */ }
+    }
+    function vis() { try { return document.visibilityState || ""; } catch (e) { return ""; } }
+    let nav = "", ua = "";
+    try { const n = performance.getEntriesByType("navigation")[0]; nav = n ? n.type : ""; } catch (e) { /* none */ }
+    try { ua = String(navigator.userAgent || "").slice(0, 160); } catch (e) { /* none */ }
+    diag.log("chat_js_loaded", { prior_events: diag.count(), nav: nav, visibility: vis(), ua: ua });
+    on(document, "visibilitychange", function () { diag.log("visibilitychange", { state: vis() }); });
+    on(document, "freeze", function () { diag.log("freeze"); });
+    on(document, "resume", function () { diag.log("resume"); });
+    on(window, "pagehide", function (e) { diag.log("pagehide", { persisted: !!(e && e.persisted) }); });
+    on(window, "pageshow", function (e) { diag.log("pageshow", { persisted: !!(e && e.persisted) }); });
+    on(window, "beforeunload", function () { diag.log("beforeunload"); });
+    on(window, "error", function (e) {
+      diag.log("js_error", { msg: String((e && e.message) || "").slice(0, 120),
+                             line: e && e.lineno, col: e && e.colno });
+    });
+    on(window, "unhandledrejection", function (e) { diag.log("unhandled_rejection", errInfo(e && e.reason)); });
+  })();
+
+  // Reads the first 1 KB only to learn whether the browser can open the chosen file.
+  // The bytes are discarded; nothing about them is logged.
+  function probeFile(f) {
+    const t0 = Date.now();
+    function done(ok, extra) {
+      const d = { ok: ok, ms: Date.now() - t0 };
+      Object.keys(extra || {}).forEach(function (k) { d[k] = extra[k]; });
+      diag.log("file_probe", d);
+    }
+    try {
+      const blob = f.slice(0, 1024);
+      if (blob.arrayBuffer) {
+        blob.arrayBuffer().then(function (b) { done(true, { bytes: b.byteLength }); },
+                                function (e) { done(false, errInfo(e)); });
+      } else if (typeof FileReader !== "undefined") {
+        const r = new FileReader();
+        r.onload = function () { done(true, { bytes: r.result ? r.result.byteLength : 0 }); };
+        r.onerror = function () { done(false, errInfo(r.error)); };
+        r.readAsArrayBuffer(blob);
+      } else {
+        done(false, { msg: "no reader available" });
+      }
+    } catch (e) { done(false, errInfo(e)); }
+  }
+  // ---- end diagnostics core ---------------------------------------------------------
+
   input.disabled = false;
   sendBtn.disabled = false;
   input.placeholder = "Ask Qalo...";
   body.innerHTML = "";
+
+  // ---- TEMPORARY diagnostics panel ----
+  (function buildDiagPanel() {
+    try {
+      const btnCss = "font:inherit;font-size:0.72rem;padding:3px 10px;border-radius:999px;" +
+        "border:1px solid rgba(20,32,74,0.25);background:#fff;cursor:pointer;";
+      const wrap = el("div", "margin:0 0 8px;font-size:0.72rem;");
+      const toggle = el("button", btnCss + "opacity:0.8;", "Diagnostics");
+      toggle.type = "button";
+      const panel = el("div", "display:none;margin-top:6px;");
+      const pre = el("pre", "max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;" +
+        "background:#f6f6f8;border:1px solid rgba(20,32,74,0.15);border-radius:8px;padding:6px;" +
+        "margin:6px 0;font-size:0.68rem;user-select:text;");
+      const copy = el("button", btnCss, "Copy Diagnostics");
+      copy.type = "button";
+      const clr = el("button", btnCss + "margin-left:6px;", "Clear");
+      clr.type = "button";
+      const msg = el("span", "margin-left:8px;");
+      let open = false;
+      function refresh() {
+        toggle.textContent = "Diagnostics (" + diag.count() + ")";
+        if (open) { pre.textContent = diag.text() || "No events yet."; pre.scrollTop = pre.scrollHeight; }
+      }
+      function showManual() {
+        open = true; panel.style.display = "block"; refresh();
+        msg.textContent = "Copy is blocked here. Press and hold the text above to select it.";
+      }
+      toggle.addEventListener("click", function () {
+        open = !open;
+        panel.style.display = open ? "block" : "none";
+        msg.textContent = "";
+        refresh();
+      });
+      copy.addEventListener("click", function () {
+        const t = diag.text();
+        let p = null;
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+            p = navigator.clipboard.writeText(t);
+          }
+        } catch (e) { p = null; }
+        if (!p) { showManual(); return; }
+        p.then(function () { msg.textContent = "Copied " + diag.count() + " events."; }, showManual);
+      });
+      clr.addEventListener("click", function () { diag.clear(); msg.textContent = "Cleared."; });
+      panel.appendChild(pre);
+      panel.appendChild(copy);
+      panel.appendChild(clr);
+      panel.appendChild(msg);
+      wrap.appendChild(toggle);
+      wrap.appendChild(panel);
+      body.appendChild(wrap);
+      diag.setOnChange(refresh);
+      refresh();
+    } catch (e) { /* the panel is optional; never break chat */ }
+  })();
 
   // Paperclip: upload a CSV to clean. File contents never go to the AI.
   const MAX_UPLOAD = 25 * 1024 * 1024;
@@ -28,9 +191,16 @@
     input.parentNode.insertBefore(attach, input);
     input.parentNode.appendChild(fileInput);
   }
-  attach.addEventListener("click", function () { fileInput.click(); });
+  attach.addEventListener("click", function () {
+    diag.log("paperclip_click");
+    fileInput.click();
+    diag.log("picker_open_called");
+  });
+  fileInput.addEventListener("cancel", function () { diag.log("picker_cancel"); });
   fileInput.addEventListener("change", function () {
     const f = fileInput.files && fileInput.files[0];
+    diag.log("picker_change", { files: fileInput.files ? fileInput.files.length : null });
+    if (f) { diag.log("file_selected", fileInfo(f)); probeFile(f); }
     fileInput.value = "";
     if (f) handleFile(f);
   });
@@ -359,17 +529,37 @@
   }
 
   async function handleFile(file) {
-    if (file.size > MAX_UPLOAD) { add("assistant", "That file is over the 25 MB limit."); return; }
+    diag.log("handleFile_enter");
+    try {
+      await handleFileCore(file);
+      diag.log("handleFile_exit");
+    } catch (err) {
+      diag.log("handleFile_exception", errInfo(err));
+      throw err;
+    }
+  }
+
+  async function handleFileCore(file) {
+    if (file.size > MAX_UPLOAD) { diag.log("size_limit_rejected", { size: file.size }); add("assistant", "That file is over the 25 MB limit."); return; }
     const note = add("assistant", "Uploading " + file.name + "...");
     const fd = new FormData();
     fd.append("file", file);
     try {
+      diag.log("upload_request_started", { size: file.size });
       const res = await fetch("/api/csv/upload", { method: "POST", body: fd });
+      diag.log("upload_response", { status: res.status, ok: res.ok });
       const data = await res.json();
-      if (!res.ok || data.error) { note.textContent = data.error || data.reply || "Upload failed."; return; }
+      diag.log("upload_body_parsed", { has_error: !!(data && data.error) });
+      if (!res.ok || data.error) {
+        diag.log("upload_rejected", { status: res.status });
+        note.textContent = data.error || data.reply || "Upload failed.";
+        return;
+      }
       note.textContent = "Got it. Check the column mapping below, then confirm.";
       addUploadCard(data);
+      diag.log("upload_succeeded", { rows: data.rows, columns: data.headers ? data.headers.length : null });
     } catch (err) {
+      diag.log("upload_failed", errInfo(err));
       note.textContent = "Connection problem. Nothing was uploaded.";
     }
   }
