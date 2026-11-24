@@ -1,6 +1,10 @@
 import os
+import re
+import sys
+import json
 import hmac
 import time
+import logging
 import secrets
 import datetime
 
@@ -141,6 +145,93 @@ def logout():
 
 app.register_blueprint(crm.bp)
 csvtools.init_app(app)  # CSV upload, cleaning and download routes
+
+
+# ---- TEMPORARY upload diagnostics: browser events -> Render logs (tagged DIAG) ----
+# Only known event names and fields are kept; text is stripped of control characters
+# and capped, so the log cannot be flooded or forged. No file contents are ever sent.
+DIAG_EVENTS = {
+    "chat_js_loaded", "paperclip_click", "picker_open_called", "picker_cancel", "picker_change",
+    "file_selected", "file_probe", "handleFile_enter", "handleFile_exit", "handleFile_exception",
+    "size_limit_rejected", "upload_request_started", "upload_response", "upload_body_parsed",
+    "upload_rejected", "upload_succeeded", "upload_failed", "visibilitychange", "freeze", "resume",
+    "pagehide", "pageshow", "beforeunload", "js_error", "unhandled_rejection",
+}
+DIAG_KEYS = {
+    "name", "size", "type", "lastModified", "files", "ok", "ms", "bytes", "msg", "status",
+    "has_error", "rows", "columns", "persisted", "state", "prior_events", "nav", "visibility",
+    "ua", "line", "col", "page",
+}
+DIAG_MAX_BODY = 4096
+DIAG_PER_MINUTE = 120
+_diag_hits = {}
+diag_log = logging.getLogger("qasalo.diag")
+if not diag_log.handlers:
+    _diag_handler = logging.StreamHandler(sys.stdout)
+    _diag_handler.setFormatter(logging.Formatter("%(message)s"))
+    diag_log.addHandler(_diag_handler)
+    diag_log.setLevel(logging.INFO)
+    diag_log.propagate = False
+
+
+def _diag_text(v, limit):
+    return "".join(ch if ch.isprintable() else " " for ch in str(v))[:limit]
+
+
+def _diag_clean(d):
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in d.items():
+        if k not in DIAG_KEYS:
+            continue
+        if v is None or isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, (int, float)):
+            if v == v and abs(v) < 1e15:
+                out[k] = v
+        elif isinstance(v, str):
+            out[k] = _diag_text(v, 160)
+    return out
+
+
+def _diag_allowed(key):
+    now = time.time()
+    hits = [t for t in _diag_hits.get(key, []) if now - t < 60]
+    allowed = len(hits) < DIAG_PER_MINUTE
+    if allowed:
+        hits.append(now)
+    _diag_hits[key] = hits
+    if len(_diag_hits) > 200:
+        for k in [k for k, v in _diag_hits.items() if not v or now - v[-1] > 60]:
+            _diag_hits.pop(k, None)
+    return allowed
+
+
+@app.route("/api/diag", methods=["POST"])
+def diag():
+    """Receives one diagnostic event per request (sendBeacon). Always answers 204."""
+    try:
+        raw = request.stream.read(DIAG_MAX_BODY + 1)
+        if len(raw) > DIAG_MAX_BODY or not _diag_allowed(client_ip()):
+            return "", 204
+        p = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(p, dict) or p.get("e") not in DIAG_EVENTS:
+            return "", 204
+        pl = str(p.get("pl") or "")
+        t = str(p.get("t") or "")
+        n = p.get("n")
+        line = {
+            "pl": pl if re.match(r"^[a-z0-9]{4,16}$", pl) else "?",
+            "n": n if isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 10**9 else None,
+            "t": t if re.match(r"^\d{4}-\d\d-\d\dT[\d:.]{6,16}Z$", t) else None,
+            "e": p["e"],
+            "d": _diag_clean(p.get("d")),
+        }
+        diag_log.info("DIAG " + json.dumps(line, separators=(",", ":")))
+    except Exception:
+        pass
+    return "", 204
 
 
 @app.route("/")
