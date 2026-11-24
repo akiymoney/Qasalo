@@ -15,7 +15,6 @@
   const MAX_UPLOAD = 25 * 1024 * 1024;
   const fileInput = document.createElement("input");
   fileInput.type = "file";
-  fileInput.accept = ".csv,.tsv,.txt,text/csv";
   fileInput.style.display = "none";
   const attach = document.createElement("button");
   attach.type = "button";
