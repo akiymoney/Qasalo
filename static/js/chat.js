@@ -320,7 +320,7 @@
     ln("Duplicates: " + fmt(e.duplicates), true);
     ln("No mailing address: " + fmt(e.missing_address), true);
     ln("Do Not Contact (file column): " + fmt(e.dnc_file), true);
-    ln("Do Not Contact (QASALO owners): " + fmt(e.dnc_neon), true);
+    ln("Rows held by Neon DNC screening (confirmed + possible): " + fmt(e.dnc_neon), true);
     ln("Kept: " + fmt(k.total), false, true);
     ln("Clean: " + fmt(k.clean), true);
     ln("Flagged for review (still in the cleaned file): " + fmt(k.flagged), true);
