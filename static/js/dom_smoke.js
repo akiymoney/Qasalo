@@ -38,6 +38,7 @@ function boot(o) {
   };
   const win = {};
   const clip = { text: null, fail: false };
+  const beacons = [];
   if (o.rich) {
     doc.visibilityState = "visible";
     doc.addEventListener = (t, f) => (docH[t] = docH[t] || []).push(f);
@@ -50,12 +51,14 @@ function boot(o) {
   });
   const ctx = { document: doc, fetch: async (u, op) => { calls.push({ url: u, opts: op }); return fetchStub(u, op); }, FormData: class { constructor() { this.d = {}; } append(k, v) { this.d[k] = v; } }, encodeURIComponent, Number, JSON, window: win, console };
   if (o.rich) {
+    ctx.Blob = class { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } };
     ctx.navigator = { userAgent: "TestUA/1.0", clipboard: { writeText: async t => { if (clip.fail) throw new Error("denied"); clip.text = t; } } };
+    if (!o.noBeacon) ctx.navigator.sendBeacon = (url, blob) => { if (o.beaconThrows) throw new Error("beacon blocked"); beacons.push({ url, type: blob.type, text: blob.parts.join("") }); return true; };
     ctx.performance = { getEntriesByType: () => [{ type: "navigate" }] };
   }
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync("chat.js", "utf8"), ctx);
-  return { body, input, wrap, calls, doc, win, docH, winH, clip, ctx,
+  return { body, input, wrap, calls, doc, win, docH, winH, clip, beacons, ctx,
     attach: wrap.children.find(c => c.attrs["aria-label"] === "Upload a CSV to clean"),
     fileInput: wrap.children.find(c => c.type === "file") };
 }
@@ -214,6 +217,34 @@ function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === 
   const s9 = mkStore(); s9.m["qasalo_diag_v1"] = "{not json";
   let loaded = true; try { const l = boot({ rich: true, store: s9 }); pick(l, mkFile("ok.csv", 10, true)); await tick(); await tick(); loaded = /File ready/.test(l.body.textContent); } catch (e) { loaded = false; }
   ok("corrupt stored trace is ignored and chat still works", loaded && events(s9)[0].e === "chat_js_loaded");
+
+
+  // 2k. every event is also sent to the server (Render logs) via sendBeacon
+  const s10 = mkStore(); const q = boot({ rich: true, store: s10 });
+  q.attach.click();
+  pick(q, mkFile("county.csv", 2048, true)); await tick(); await tick();
+  const sentEv = q.beacons.map(b => JSON.parse(b.text));
+  const storedEv = events(s10);
+  ok("each stored event was sent to /api/diag as JSON", q.beacons.length === storedEv.length && q.beacons.every(b => b.url === "/api/diag" && b.type === "application/json"), q.beacons.length + " vs " + storedEv.length);
+  ok("sent events carry the same sequence number, time, name and data as the panel", sentEv.every((m, i) => m.n === storedEv[i].n && m.t === storedEv[i].t && m.e === storedEv[i].e && JSON.stringify(m.d) === JSON.stringify(storedEv[i].d)));
+  ok("one page id per page load, valid for the server", sentEv.every(m => m.pl === sentEv[0].pl) && /^[a-z0-9]{4,16}$/.test(sentEv[0].pl) && sentEv[0].d.page === sentEv[0].pl);
+  const q2 = boot({ rich: true, store: s10 });
+  ok("a reload gets a new page id", JSON.parse(q2.beacons[0].text).pl !== sentEv[0].pl);
+  q.body.find(e => e.tag === "button" && e._text === "Show sample")[0].click(); await tick();
+  const allSent = q.beacons.map(b => b.text).join("\n");
+  ok("nothing sent to the server contains cell values, headers or file contents", !/1 St/.test(allSent) && !/Mailing Address/.test(allSent) && !/Owner Name/.test(allSent));
+  const s11 = mkStore();
+  const r1 = boot({ rich: true, store: s11, fetch: async () => ({ ok: false, status: 400, json: async () => ({ error: "SECRET-ROW-VALUE" }) }) });
+  pick(r1, mkFile("bad.csv", 10, true)); await tick(); await tick();
+  ok("server error text is never sent back to the server logs", !/SECRET-ROW-VALUE/.test(r1.beacons.map(b => b.text).join("")));
+  ok("lifecycle events are sent too", (() => { r1.docH.visibilitychange.forEach(h => h()); r1.winH.pagehide.forEach(h => h({ persisted: false })); return r1.beacons.some(b => /"e":"pagehide"/.test(b.text)) && r1.beacons.some(b => /"e":"visibilitychange"/.test(b.text)); })());
+  const nb = boot({ rich: true, store: mkStore(), noBeacon: true });
+  pick(nb, mkFile("ok.csv", 10, true)); await tick(); await tick();
+  ok("no sendBeacon in this browser: upload and panel still work", /File ready: county\.csv/.test(nb.body.textContent));
+  const tb = boot({ rich: true, store: mkStore(), beaconThrows: true });
+  pick(tb, mkFile("ok.csv", 10, true)); await tick(); await tick();
+  ok("sendBeacon throwing never breaks the upload", /File ready: county\.csv/.test(tb.body.textContent));
+  ok("beacon requests are the only extra network calls (fetch is untouched)", q.calls.every(c => !/\/api\/diag/.test(c.url)));
 
   console.log(fail ? "\n" + fail + " FAILED" : "\nAll chat.js smoke checks passed");
   process.exit(fail ? 1 : 0);
