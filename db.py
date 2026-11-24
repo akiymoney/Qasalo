@@ -180,6 +180,139 @@ CREATE TABLE IF NOT EXISTS opportunities (
 );
 CREATE INDEX IF NOT EXISTS idx_opps_parcel ON opportunities (parcel_id);
 CREATE INDEX IF NOT EXISTS idx_opps_owner ON opportunities (owner_id);
+
+-- =====================================================================
+-- PHASE A: File Manager (additive; nothing above is changed)
+-- =====================================================================
+
+CREATE TABLE IF NOT EXISTS folders (
+    id              SERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    parent_id       INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    archived_at     TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS files (
+    id                  SERIAL PRIMARY KEY,
+    folder_id           INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
+    name                TEXT NOT NULL,
+    content_type        TEXT,
+    size_bytes          BIGINT,
+    current_version_id  INTEGER,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    archived_at         TIMESTAMPTZ
+);
+
+-- Active names are unique, including root rows where the parent id is NULL.
+-- Create the index when missing. Replace an older index once if it lacks
+-- NULLS NOT DISTINCT. Leave a correct index untouched on later startups.
+DO \[ DECLARE
+    folder_ok boolean;
+    file_ok boolean;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_index ix
+        JOIN pg_class i ON i.oid = ix.indexrelid
+        JOIN pg_class t ON t.oid = ix.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'public'
+          AND t.relname = 'folders'
+          AND i.relname = 'uq_active_folder_name'
+          AND ix.indisunique
+          AND ix.indnullsnotdistinct
+    ) INTO folder_ok;
+
+    IF NOT folder_ok THEN
+        DROP INDEX IF EXISTS uq_active_folder_name;
+        CREATE UNIQUE INDEX uq_active_folder_name
+            ON folders (parent_id, name) NULLS NOT DISTINCT
+            WHERE archived_at IS NULL;
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_index ix
+        JOIN pg_class i ON i.oid = ix.indexrelid
+        JOIN pg_class t ON t.oid = ix.indrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'public'
+          AND t.relname = 'files'
+          AND i.relname = 'uq_active_file_name'
+          AND ix.indisunique
+          AND ix.indnullsnotdistinct
+    ) INTO file_ok;
+
+    IF NOT file_ok THEN
+        DROP INDEX IF EXISTS uq_active_file_name;
+        CREATE UNIQUE INDEX uq_active_file_name
+            ON files (folder_id, name) NULLS NOT DISTINCT
+            WHERE archived_at IS NULL;
+    END IF;
+END \];
+
+CREATE TABLE IF NOT EXISTS file_versions (
+    id              SERIAL PRIMARY KEY,
+    file_id         INTEGER NOT NULL REFERENCES files(id) ON DELETE RESTRICT,
+    storage_key     TEXT NOT NULL UNIQUE,
+    size_bytes      BIGINT NOT NULL,
+    content_type    TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by      TEXT,
+    note            TEXT
+);
+
+CREATE OR REPLACE FUNCTION prevent_version_mutation()
+RETURNS TRIGGER AS \[ BEGIN
+    RAISE EXCEPTION 'file_versions records are immutable';
+END; \] LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_file_versions_immutable ON file_versions;
+CREATE TRIGGER trg_file_versions_immutable
+    BEFORE UPDATE OR DELETE ON file_versions
+    FOR EACH ROW EXECUTE FUNCTION prevent_version_mutation();
+
+DO \[ BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.table_constraints
+        WHERE constraint_name = 'fk_files_current_version'
+    ) THEN
+        ALTER TABLE files
+            ADD CONSTRAINT fk_files_current_version
+            FOREIGN KEY (current_version_id) REFERENCES file_versions(id);
+    END IF;
+END \];
+
+CREATE OR REPLACE FUNCTION check_current_version_belongs()
+RETURNS TRIGGER AS \[ BEGIN
+    IF NEW.current_version_id IS NOT NULL THEN
+        IF NOT EXISTS (
+            SELECT 1 FROM file_versions
+            WHERE id = NEW.current_version_id AND file_id = NEW.id
+        ) THEN
+            RAISE EXCEPTION 'current_version_id must reference a version of this file';
+        END IF;
+    END IF;
+    RETURN NEW;
+END; \] LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_files_current_version ON files;
+CREATE TRIGGER trg_files_current_version
+    BEFORE INSERT OR UPDATE OF current_version_id ON files
+    FOR EACH ROW EXECUTE FUNCTION check_current_version_belongs();
+
+CREATE TABLE IF NOT EXISTS file_operations (
+    id              SERIAL PRIMARY KEY,
+    at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor           TEXT NOT NULL DEFAULT 'owner',
+    op              TEXT NOT NULL,
+    folder_id       INTEGER,
+    file_id         INTEGER,
+    version_id      INTEGER,
+    details         JSONB,
+    summary         TEXT NOT NULL
+);
 """
 
 # One query, one connection: every home-screen count comes from here.
