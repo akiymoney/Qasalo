@@ -179,6 +179,52 @@ no_owner = clean(c, up, mapping={"address": 1}).get_json()
 check("no owner column: DNC not completed", no_owner["dnc"]["status"] == "not_completed")
 check("unmapped rules are listed, not silently skipped", any("Duplicate check" in s for s in no_owner["rules_not_run"]))
 
+print("6b. Every Do Not Contact row is excluded from the cleaned file AND recorded in the review file")
+DNCCSV = "Owner Name,Mailing Address,City,State,Zip,APN,County,DNC\n" + "\n".join([
+    "Ann Lee,1 Main St,Tulsa,OK,74101,1-1,Pawnee,",            # r2 clean, kept
+    "Bo Kay,2 Oak St,Tulsa,OK,74101,2-2,Pawnee,Y",              # r3 uploaded DNC flag
+    "John Smith,12 Oak St,Austin,TX,78701,3-3,Pawnee,",         # r4 Neon confirmed (name+address)
+    "John Smith,,Austin,TX,78701,4-4,Pawnee,",                  # r5 Neon name only AND no address
+    "Mary Jones,9 Elm St,Austin,TX,78701,5-5,Pawnee,",          # r6 Neon name only
+    "Cy Dee,5 Pine St,Tulsa,OK,74101,6-6,Pawnee,",              # r7 clean, kept
+    "John Smith,12 Oak St,Austin,TX,78701,3-3,Pawnee,",         # r8 Neon confirmed AND duplicate of r4
+]) + "\n"
+ud = upload(c, DNCCSV, "dnc.csv").get_json()
+rd = clean(c, ud).get_json()
+rev = rows_of(out_path(rd, "review"))
+rev_by_row = {r[0]: r[1] for r in rev[1:]}
+cl = rows_of(out_path(rd, "clean"))
+names_clean = [r[0] for r in cl[1:]]
+check("uploaded DNC flag: removed from cleaned file", "Bo Kay" not in names_clean, names_clean)
+check("uploaded DNC flag: recorded in review file as uploaded_dnc", "uploaded_dnc" in rev_by_row.get("3", "").lower().replace(" ", "_") or "uploaded" in rev_by_row.get("3", "").lower(), rev_by_row)
+check("uploaded DNC flag counted once, as a file DNC (not a Neon match)", rd["excluded"]["dnc_file"] == 1, rd["excluded"])
+check("confirmed Neon DNC: in review, not in cleaned", "Confirmed Do Not Contact" in rev_by_row.get("4", "") and "John Smith" not in names_clean, rev_by_row)
+check("Neon DNC + missing address: recorded in review (does not vanish)", "5" in rev_by_row, rev_by_row)
+check("Neon DNC + duplicate: recorded in review (does not vanish)", "8" in rev_by_row, rev_by_row)
+check("name-only Neon DNC: in review, not in cleaned", "name only" in rev_by_row.get("6", "").lower() and "Mary Jones" not in names_clean, rev_by_row)
+check("each DNC row counted exactly once", rd["excluded"]["dnc_file"] + rd["excluded"]["dnc_neon"] == 5 and rd["excluded"]["missing_address"] == 0 and rd["excluded"]["duplicates"] == 0, rd["excluded"])
+check("DNC counts reconcile", rd["reconciles"] and rd["total_rows"] == 7, rd)
+check("kept = 2 clean rows only", rd["retained"] == {"total": 2, "clean": 2, "flagged": 0}, rd["retained"])
+check("review file holds every DNC row (5)", len(rev) - 1 == 5, len(rev) - 1)
+check("review download is offered when only DNC rows exist", rd["has_review_file"] is True)
+check("'flagged, still in cleaned file' breakdown only lists rows that ARE in the cleaned file", sum(b["count"] for b in rd["flagged_breakdown"]) == rd["retained"]["flagged"], rd["flagged_breakdown"])
+check("DNC review rows are reported separately", sum(b["count"] for b in rd.get("held_for_review", [])) == 5, rd.get("held_for_review"))
+check("review row keeps the original data", any(r[2] == "Bo Kay" for r in rev[1:]))
+
+print("6c. Address-only and ambiguous Do Not Contact matches")
+AMB = "Owner Name,Mailing Address,City,State,Zip\n" + "\n".join([
+    "Sam New,12 Oak St,Austin,TX,78701",       # r2 address matches John Smith, name does not -> address only
+    "Mary Jones,12 Oak St,Austin,TX,78701",    # r3 name = Mary Jones, address = John Smith's -> ambiguous
+    "Zed Ok,3 Fir St,Austin,TX,78701",         # r4 no match -> kept
+]) + "\n"
+ua = upload(c, AMB, "amb.csv").get_json()
+ra = clean(c, ua).get_json()
+rv = {r[0]: r[1] for r in rows_of(out_path(ra, "review"))[1:]}
+cn = [r[0] for r in rows_of(out_path(ra, "clean"))[1:]]
+check("address-only DNC: in review only", "address only" in rv.get("2", "").lower() and "Sam New" not in cn, rv)
+check("ambiguous DNC: in review only", "ambiguous" in rv.get("3", "").lower() and "Mary Jones" not in cn, rv)
+check("no-match row kept, nothing else lost", cn == ["Zed Ok"] and ra["reconciles"], (cn, ra["retained"]))
+
 print("7. Bad input")
 check("Excel extension rejected", upload(c, "x", "a.xlsx").status_code == 400)
 check("zip/Excel bytes rejected", upload(c, "", "a.csv", raw=b"PK\x03\x04junk").status_code == 400)
