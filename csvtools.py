@@ -45,10 +45,11 @@ LABELS = {
     "dnc": "Do Not Contact flag",
 }
 
-PRIORITY = ["confirmed_dnc", "possible_dnc_name", "possible_dnc_address",
+PRIORITY = ["uploaded_dnc", "confirmed_dnc", "possible_dnc_name", "possible_dnc_address",
             "possible_dnc_ambiguous", "apn_no_county", "similar", "ragged",
             "no_owner", "incomplete_address"]
 REASON_LABEL = {
+    "uploaded_dnc": "Uploaded Do Not Contact flag",
     "confirmed_dnc": "Confirmed Do Not Contact (name + address)",
     "possible_dnc_name": "Possible Do Not Contact (name only)",
     "possible_dnc_address": "Possible Do Not Contact (address only)",
@@ -59,6 +60,8 @@ REASON_LABEL = {
     "no_owner": "Missing owner name",
     "incomplete_address": "Incomplete mailing address",
 }
+DNC_VERDICT_CODE = {"match": "confirmed_dnc", "name_only": "possible_dnc_name",
+                    "address_only": "possible_dnc_address", "ambiguous": "possible_dnc_ambiguous"}
 TRUTHY = {"y", "yes", "true", "t", "1", "x", "dnc", "do not contact", "do not mail"}
 DELIMITER_NAMES = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe"}
 
@@ -389,7 +392,9 @@ def run_clean(fid, meta, idx, file_county, use_neon):
 
     ex = {"dnc_file": 0, "dnc_neon": 0, "missing_address": 0, "duplicates": 0}
     total = blank = clean_n = flagged = 0
-    breakdown = {}
+    breakdown = {}   # retained rows flagged for review (they ARE in the cleaned file)
+    held = {}        # Do Not Contact rows removed from the cleaned file, recorded in the review file
+    review_rows = 0
     seen_ex, seen_loose = {}, {}
 
     def dup_check(kind, ek, lk, line):
@@ -430,31 +435,27 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                 full = _full_address(street, city, state, zipc)
                 reasons = []
 
-                # 1) Do Not Contact, from the file's own column (preserve existing behaviour)
+                out_cells = [_safe_cell(c) for c in cells]
+
+                # 1) Do Not Contact, from the file's own column.
+                # Every Do Not Contact row is removed from the cleaned file and recorded once
+                # in the review file with its reason. It skips all later rules, so it is
+                # counted exactly once and never disappears from both files.
                 if idx.get("dnc") is not None and g(cells, "dnc").casefold() in TRUTHY:
                     ex["dnc_file"] += 1
+                    held["uploaded_dnc"] = held.get("uploaded_dnc", 0) + 1
+                    wr.writerow([line, REASON_LABEL["uploaded_dnc"]] + out_cells)
+                    review_rows += 1
                     continue
-                # 2) Do Not Contact, from QASALO's owners (read-only).
-                # All Neon DNC outcomes are excluded from the cleaned file and
-                # written only to the review file with a distinct reason.
-                dnc_exclude = False
+                # 2) Do Not Contact, from QASALO's owners (read-only lookup; nothing is written there)
                 if dnc["active"]:
-                    verdict = _dnc_verdict(dnc, name, full)
-                    if verdict == "match":
-                        reasons.append(("confirmed_dnc", REASON_LABEL["confirmed_dnc"]))
-                        dnc_exclude = True
-                    elif verdict == "name_only":
-                        reasons.append(("possible_dnc_name", REASON_LABEL["possible_dnc_name"]))
-                        dnc_exclude = True
-                    elif verdict == "address_only":
-                        reasons.append(("possible_dnc_address", REASON_LABEL["possible_dnc_address"]))
-                        dnc_exclude = True
-                    elif verdict == "ambiguous":
-                        reasons.append(("possible_dnc_ambiguous",
-                                        REASON_LABEL["possible_dnc_ambiguous"]))
-                        dnc_exclude = True
-                    if dnc_exclude:
+                    code = DNC_VERDICT_CODE.get(_dnc_verdict(dnc, name, full))
+                    if code:
                         ex["dnc_neon"] += 1
+                        held[code] = held.get(code, 0) + 1
+                        wr.writerow([line, REASON_LABEL[code]] + out_cells)
+                        review_rows += 1
+                        continue
                 # 3) No mailing address
                 if idx.get("address") is not None and not street:
                     ex["missing_address"] += 1
@@ -488,19 +489,13 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                         and not (city or state or zipc)):
                     reasons.append(("incomplete_address", REASON_LABEL["incomplete_address"]))
 
-                out_cells = [_safe_cell(c) for c in cells]
                 if reasons:
-                    # Always write review rows when there is any reason.
+                    flagged += 1
                     primary = min((r[0] for r in reasons), key=PRIORITY.index)
                     breakdown[primary] = breakdown.get(primary, 0) + 1
                     wr.writerow([line, "; ".join(r[1] for r in reasons)] + out_cells)
-                    if dnc_exclude:
-                        # Neon DNC: review only; already counted in ex["dnc_neon"]
-                        pass
-                    else:
-                        # Non-DNC flagged rows stay in the cleaned file as before
-                        flagged += 1
-                        wc.writerow(out_cells)
+                    review_rows += 1
+                    wc.writerow(out_cells)
                 else:
                     clean_n += 1
                     wc.writerow(out_cells)
@@ -512,9 +507,7 @@ def run_clean(fid, meta, idx, file_county, use_neon):
                 pass
         raise
 
-    # Keep the review file if any rows were written to it (DNC or other reasons).
-    # flagged only counts non-DNC review rows; breakdown covers all review reasons.
-    if not breakdown:
+    if review_rows == 0:
         try:
             os.remove(out_review)
         except OSError:
@@ -550,7 +543,10 @@ def run_clean(fid, meta, idx, file_county, use_neon):
         "file_county": file_county,
         "dnc": {"status": dnc["status"], "detail": dnc["detail"]},
         "rules_not_run": rules_not_run, "notes": notes,
-        "has_review_file": bool(breakdown),
+        "held_for_review": [{"reason": REASON_LABEL[c], "count": held[c]}
+                            for c in PRIORITY if c in held],
+        "review_rows": review_rows,
+        "has_review_file": review_rows > 0,
     }
     with open(_p("%s_%s.json" % (fid, run)), "w", encoding="utf-8") as fh:
         json.dump(report, fh)
