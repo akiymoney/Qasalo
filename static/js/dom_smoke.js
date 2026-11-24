@@ -1,4 +1,5 @@
 // Minimal fake DOM to prove chat.js loads, builds the upload card and report card, and sends the right requests.
+// Part 2 covers the TEMPORARY upload diagnostics logger.
 const fs = require("fs"), vm = require("vm");
 class El {
   constructor(tag) { this.tag = tag; this.children = []; this.style = { cssText: "" }; this.listeners = {}; this._text = ""; this.hidden = false; this.attrs = {}; this.parentNode = null; this.value = ""; }
@@ -12,15 +13,6 @@ class El {
   click() { (this.listeners.click || []).forEach(f => f()); }
   find(pred, out = []) { if (pred(this)) out.push(this); this.children.forEach(c => c.find(pred, out)); return out; }
 }
-const body = new El("div"), input = new El("input"), sendBtn = new El("button"), wrap = new El("div");
-wrap.appendChild(input); wrap.appendChild(sendBtn);
-const doc = {
-  getElementById: id => ({ "chat-body": body, "chat-text": input })[id],
-  querySelector: sel => sel === ".chat-input .btn" ? sendBtn : null,
-  createElement: t => new El(t),
-  createTextNode: t => { const e = new El("#text"); e._text = t; return e; },
-};
-const calls = [];
 const UP = { type: "csv_upload", id: "abcdefghijklmnop", filename: "county.csv", size_kb: 12, rows: 11, ragged: 1, blank: 1, delimiter: "comma",
   headers: ["Owner Name", "Mailing Address", "APN", "County", "Notes"],
   roles: [{ role: "owner", label: "Owner name" }, { role: "address", label: "Mailing address (street)" }, { role: "apn", label: "Parcel number (APN)" }, { role: "county", label: "County" }],
@@ -31,19 +23,62 @@ const REP = { type: "csv_report", id: "abcdefghijklmnop", run: "deadbeef", filen
   mapping: [{ role: "owner", label: "Owner name", header: "Owner Name" }, { role: "dnc", label: "Do Not Contact flag", header: null }],
   dnc: { status: "not_completed", detail: "The database could not be reached, so Do Not Contact screening could not run." },
   rules_not_run: ["Missing mailing address check: no address column is mapped."], notes: ["1 column(s) were not recognised and are kept unchanged."], has_review_file: true };
-const fetchStub = async (url, opts) => {
-  calls.push({ url, opts });
-  const json = url.startsWith("/api/csv/upload") ? UP : url.startsWith("/api/csv/clean") ? REP : { headers: UP.headers, rows: [["A", "1 St", "9", "X", "n"]] };
-  return { ok: true, json: async () => json };
-};
-const ctx = { document: doc, fetch: fetchStub, FormData: class { constructor() { this.d = {}; } append(k, v) { this.d[k] = v; } }, encodeURIComponent, Number, JSON, window: {}, console };
-vm.createContext(ctx);
-vm.runInContext(fs.readFileSync("chat.js", "utf8"), ctx);
+
+// Builds a fresh page. rich=true supplies window/document events, sessionStorage, navigator, performance.
+function boot(o) {
+  o = o || {};
+  const body = new El("div"), input = new El("input"), sendBtn = new El("button"), wrap = new El("div");
+  wrap.appendChild(input); wrap.appendChild(sendBtn);
+  const calls = [], docH = {}, winH = {};
+  const doc = {
+    getElementById: id => ({ "chat-body": body, "chat-text": input })[id],
+    querySelector: sel => sel === ".chat-input .btn" ? sendBtn : null,
+    createElement: t => new El(t),
+    createTextNode: t => { const e = new El("#text"); e._text = t; return e; },
+  };
+  const win = {};
+  const clip = { text: null, fail: false };
+  if (o.rich) {
+    doc.visibilityState = "visible";
+    doc.addEventListener = (t, f) => (docH[t] = docH[t] || []).push(f);
+    win.addEventListener = (t, f) => (winH[t] = winH[t] || []).push(f);
+    win.sessionStorage = o.store;
+  }
+  const fetchStub = o.fetch || (async (url, opts) => {
+    const json = url.startsWith("/api/csv/upload") ? UP : url.startsWith("/api/csv/clean") ? REP : { headers: UP.headers, rows: [["A", "1 St", "9", "X", "n"]] };
+    return { ok: true, status: 200, json: async () => json };
+  });
+  const ctx = { document: doc, fetch: async (u, op) => { calls.push({ url: u, opts: op }); return fetchStub(u, op); }, FormData: class { constructor() { this.d = {}; } append(k, v) { this.d[k] = v; } }, encodeURIComponent, Number, JSON, window: win, console };
+  if (o.rich) {
+    ctx.navigator = { userAgent: "TestUA/1.0", clipboard: { writeText: async t => { if (clip.fail) throw new Error("denied"); clip.text = t; } } };
+    ctx.performance = { getEntriesByType: () => [{ type: "navigate" }] };
+  }
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync("chat.js", "utf8"), ctx);
+  return { body, input, wrap, calls, doc, win, docH, winH, clip, ctx,
+    attach: wrap.children.find(c => c.attrs["aria-label"] === "Upload a CSV to clean"),
+    fileInput: wrap.children.find(c => c.type === "file") };
+}
 const tick = () => new Promise(r => setTimeout(r, 5));
+function mkStore(failSet) {
+  const m = {};
+  return { m, getItem: k => (k in m ? m[k] : null), setItem: (k, v) => { if (failSet && failSet.fail) throw new Error("quota"); m[k] = v; } };
+}
+function mkFile(name, size, readOk) {
+  return { name, size, type: "text/csv", lastModified: 1700000000000,
+    slice() { return { arrayBuffer: readOk === false ? async () => { throw new Error("NotReadableError") } : async () => new ArrayBuffer(1024) }; } };
+}
+function pick(p, file) { p.fileInput.files = [file]; (p.fileInput.listeners.change || []).forEach(f => f()); }
+function events(store) { return JSON.parse(store.m["qasalo_diag_v1"] || "[]"); }
+function names(store) { return events(store).map(e => e.e); }
+function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === expected[i]) i++; } return i === expected.length; }
+
 (async () => {
-  let fail = 0; const ok = (l, c) => { console.log(c ? "  PASS" : "  FAIL", l); if (!c) fail++; };
-  const attach = wrap.children.find(c => c.attrs["aria-label"] === "Upload a CSV to clean");
-  const fileInput = wrap.children.find(c => c.type === "file");
+  let fail = 0; const ok = (l, c, extra) => { console.log(c ? "  PASS" : "  FAIL", l, c ? "" : (extra || "")); if (!c) fail++; };
+
+  console.log("Part 1: upload and report cards (browser without lifecycle events or storage)");
+  const p = boot();
+  const attach = p.attach, fileInput = p.fileInput, wrap = p.wrap, input = p.input, body = p.body, calls = p.calls;
   ok("paperclip button added before the text box", attach && wrap.children.indexOf(attach) < wrap.children.indexOf(input));
   ok("hidden file input has no accept filter (server validates the extension)", fileInput && !fileInput.accept && fileInput.style.display === "none");
   fileInput.files = [{ name: "county.csv", size: 1000 }];
@@ -70,6 +105,116 @@ const tick = () => new Promise(r => setTimeout(r, 5));
   const links = body.find(e => e.tag === "a");
   ok("two download links with safe URLs", links.length === 2 && links[0].href === "/api/csv/download/abcdefghijklmnop/deadbeef/clean" && links[1].href.endsWith("/review"));
   ok("filenames/headers rendered as text, not HTML", !body.find(e => e.tag === "script").length);
+
+  console.log("\nPart 2: diagnostics logger");
+  // 2a. normal flow
+  const store = mkStore();
+  const a = boot({ rich: true, store });
+  ok("loading chat.js logs chat_js_loaded with navigation type", events(store)[0] && events(store)[0].e === "chat_js_loaded" && events(store)[0].d.nav === "navigate" && events(store)[0].d.visibility === "visible");
+  a.attach.click();
+  pick(a, mkFile("county.csv", 2048, true));
+  await tick(); await tick();
+  const n1 = names(store);
+  ok("event order: click, picker, selection, handleFile, upload start, response, parsed, success, exit",
+    inOrder(n1, ["paperclip_click", "picker_open_called", "picker_change", "file_selected", "handleFile_enter", "upload_request_started", "upload_response", "upload_body_parsed", "upload_succeeded", "handleFile_exit"]), n1.join(","));
+  const sel = events(store).find(e => e.e === "file_selected").d;
+  ok("file metadata logged: name, size, MIME type, lastModified", sel.name === "county.csv" && sel.size === 2048 && sel.type === "text/csv" && sel.lastModified === "2023-11-14T22:13:20.000Z", JSON.stringify(sel));
+  const pr = events(store).find(e => e.e === "file_probe");
+  ok("file readability test logged as readable", pr && pr.d.ok === true && pr.d.bytes === 1024, JSON.stringify(pr));
+  const resp = events(store).find(e => e.e === "upload_response").d;
+  ok("response status and ok flag logged", resp.status === 200 && resp.ok === true);
+  const ev = events(store);
+  ok("every event has an increasing sequence number and an ISO timestamp", ev.every((e, i) => (i === 0 || e.n === ev[i - 1].n + 1) && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(e.t)));
+  ok("upload still reached the server exactly as before", a.calls.length === 1 && a.calls[0].url === "/api/csv/upload" && /File ready: county\.csv/.test(a.body.textContent));
+
+  // 2b. privacy: sample tap shows cell values on screen but never in storage
+  const sb = a.body.find(e => e.tag === "button" && e._text === "Show sample")[0];
+  sb.click(); await tick();
+  const raw = store.m["qasalo_diag_v1"];
+  ok("cell values are on screen after the sample tap", /1 St/.test(a.body.textContent));
+  ok("stored diagnostics contain no cell values, headers or file contents", !/1 St/.test(raw) && !/Mailing Address/.test(raw) && !/Owner Name/.test(raw));
+
+  // 2c. unreadable file: logged, upload behaviour unchanged
+  const s2 = mkStore(); const b = boot({ rich: true, store: s2 });
+  pick(b, mkFile("locked.csv", 500, false)); await tick(); await tick();
+  const pb = events(s2).find(e => e.e === "file_probe");
+  ok("unreadable file: probe logs ok:false with an error name", pb && pb.d.ok === false && pb.d.msg === "NotReadableError", JSON.stringify(pb));
+  ok("unreadable file: upload is still attempted, as before", b.calls.length === 1 && b.calls[0].url === "/api/csv/upload");
+
+  // 2d. transport failure
+  const s3 = mkStore();
+  const c = boot({ rich: true, store: s3, fetch: async () => { throw new TypeError("Failed to fetch"); } });
+  pick(c, mkFile("x.csv", 10, true)); await tick(); await tick();
+  const uf = events(s3).find(e => e.e === "upload_failed");
+  ok("fetch rejection logged as upload_failed with the error", uf && uf.d.name === "TypeError" && uf.d.msg === "Failed to fetch", JSON.stringify(uf));
+  ok("transport failure: same message shown to the user", /Connection problem\. Nothing was uploaded\./.test(c.body.textContent));
+  ok("handleFile_exit still logged after a failure", names(s3).includes("handleFile_exit"));
+
+  // 2e. server rejection: status logged, message text NOT logged
+  const s4 = mkStore();
+  const d = boot({ rich: true, store: s4, fetch: async () => ({ ok: false, status: 400, json: async () => ({ error: "SECRET-ROW-VALUE" }) }) });
+  pick(d, mkFile("bad.csv", 10, true)); await tick(); await tick();
+  const ur = events(s4).find(e => e.e === "upload_rejected");
+  ok("server rejection logged with status", ur && ur.d.status === 400, JSON.stringify(ur));
+  ok("server message text is shown to the user but never stored", /SECRET-ROW-VALUE/.test(d.body.textContent) && !/SECRET-ROW-VALUE/.test(s4.m["qasalo_diag_v1"]));
+
+  // 2f. picker cancel and empty selection
+  const s5 = mkStore(); const e5 = boot({ rich: true, store: s5 });
+  (e5.fileInput.listeners.cancel || []).forEach(f => f());
+  e5.fileInput.files = []; (e5.fileInput.listeners.change || []).forEach(f => f());
+  ok("picker cancel and empty selection are logged", names(s5).includes("picker_cancel") && events(s5).some(e => e.e === "picker_change" && e.d.files === 0));
+  ok("no upload is attempted for an empty selection", e5.calls.length === 0);
+
+  // 2g. lifecycle and errors
+  const s6 = mkStore(); const f = boot({ rich: true, store: s6 });
+  f.doc.visibilityState = "hidden"; f.docH.visibilitychange.forEach(h => h());
+  f.docH.freeze.forEach(h => h()); f.docH.resume.forEach(h => h());
+  f.winH.pagehide.forEach(h => h({ persisted: true })); f.winH.pageshow.forEach(h => h({ persisted: false }));
+  f.winH.beforeunload.forEach(h => h());
+  f.winH.error.forEach(h => h({ message: "boom", lineno: 5, colno: 7, filename: "https://x/y.js" }));
+  f.winH.unhandledrejection.forEach(h => h({ reason: new Error("rejected") }));
+  const l6 = events(s6);
+  ok("visibilitychange logs the new state", l6.some(e => e.e === "visibilitychange" && e.d.state === "hidden"));
+  ok("freeze, resume, pagehide, pageshow, beforeunload logged", ["freeze", "resume", "pagehide", "pageshow", "beforeunload"].every(n => l6.some(e => e.e === n)));
+  ok("pagehide records whether the page was cached", l6.find(e => e.e === "pagehide").d.persisted === true);
+  ok("window errors and unhandled rejections logged", l6.some(e => e.e === "js_error" && e.d.msg === "boom" && e.d.line === 5) && l6.some(e => e.e === "unhandled_rejection" && e.d.msg === "rejected"));
+  ok("error script URL is not stored", !/y\.js/.test(s6.m["qasalo_diag_v1"]));
+
+  // 2h. survives a reload; capped at 300
+  const before = events(store); const lastN = before[before.length - 1].n;
+  const g = boot({ rich: true, store });
+  const after = events(store);
+  ok("events survive a reload and the sequence continues", after.length === before.length + 1 && after[after.length - 1].e === "chat_js_loaded" && after[after.length - 1].d.prior_events === before.length && after[after.length - 1].n === lastN + 1);
+  for (let i = 0; i < 350; i++) g.docH.visibilitychange.forEach(h => h());
+  ok("log is capped at the latest 300 events", events(store).length === 300 && events(store)[299].n === lastN + 351);
+
+  // 2i. panel
+  const s7 = mkStore(); const h = boot({ rich: true, store: s7 });
+  h.attach.click();
+  const toggle = h.body.find(e => e.tag === "button" && /^Diagnostics/.test(e._text))[0];
+  ok("Diagnostics toggle shows the event count", toggle && /Diagnostics \(\d+\)/.test(toggle._text), toggle && toggle._text);
+  ok("trace is hidden until the toggle is tapped", !/paperclip_click/.test(h.body.textContent));
+  toggle.click();
+  ok("tapping shows the trace", /paperclip_click/.test(h.body.textContent) && /chat_js_loaded/.test(h.body.textContent));
+  const copyBtn = h.body.find(e => e.tag === "button" && e._text === "Copy Diagnostics")[0];
+  copyBtn.click(); await tick();
+  ok("Copy Diagnostics puts the full trace on the clipboard", h.clip.text && /paperclip_click/.test(h.clip.text) && /#1 /.test(h.clip.text));
+  ok("copy confirmation is shown", /Copied \d+ events/.test(h.body.textContent));
+  h.clip.fail = true; copyBtn.click(); await tick();
+  ok("blocked clipboard falls back to manual selection", /Copy is blocked here/.test(h.body.textContent));
+  const clr = h.body.find(e => e.tag === "button" && e._text === "Clear")[0];
+  clr.click();
+  ok("Clear empties the stored trace", events(s7).length === 0);
+
+  // 2j. logger can never break the app
+  const flaky = { fail: true }; const s8 = mkStore(flaky);
+  const k = boot({ rich: true, store: s8 });
+  pick(k, mkFile("ok.csv", 10, true)); await tick(); await tick();
+  ok("blocked or full sessionStorage: upload still works", /File ready: county\.csv/.test(k.body.textContent));
+  const s9 = mkStore(); s9.m["qasalo_diag_v1"] = "{not json";
+  let loaded = true; try { const l = boot({ rich: true, store: s9 }); pick(l, mkFile("ok.csv", 10, true)); await tick(); await tick(); loaded = /File ready/.test(l.body.textContent); } catch (e) { loaded = false; }
+  ok("corrupt stored trace is ignored and chat still works", loaded && events(s9)[0].e === "chat_js_loaded");
+
   console.log(fail ? "\n" + fail + " FAILED" : "\nAll chat.js smoke checks passed");
   process.exit(fail ? 1 : 0);
 })();
