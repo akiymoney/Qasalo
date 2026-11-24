@@ -30,6 +30,8 @@
   const diag = (function () {
     const KEY = "qasalo_diag_v1", MAX = 300;
     let events = [], seq = 0, store = null, onChange = null;
+    // One id per page load, so the phone trace and the Render log can be matched up.
+    const PAGE = (Math.random().toString(36).slice(2, 10) || "p" + Date.now().toString(36)).toLowerCase();
     try { store = window.sessionStorage || null; } catch (e) { store = null; }
     try {
       const raw = store ? store.getItem(KEY) : null;
@@ -42,12 +44,25 @@
     function save() {
       try { if (store) store.setItem(KEY, JSON.stringify(events)); } catch (e) { /* blocked or full */ }
     }
+    // Also sends each event to the server (Render logs, tagged DIAG). sendBeacon still
+    // delivers while the page is closing, freezing or reloading. Failures are ignored.
+    function ship(ev) {
+      try {
+        if (typeof navigator !== "undefined" && navigator.sendBeacon) {
+          navigator.sendBeacon("/api/diag", new Blob(
+            [JSON.stringify({ pl: PAGE, n: ev.n, t: ev.t, e: ev.e, d: ev.d })],
+            { type: "application/json" }));
+        }
+      } catch (e) { /* diagnostics must never break the app */ }
+    }
     function log(name, data) {
       try {
         seq += 1;
-        events.push({ n: seq, t: new Date().toISOString(), e: name, d: data || {} });
+        const ev = { n: seq, t: new Date().toISOString(), e: name, d: data || {} };
+        events.push(ev);
         if (events.length > MAX) events = events.slice(-MAX);
         save();
+        ship(ev);
         if (onChange) onChange();
       } catch (e) { /* diagnostics must never break the app */ }
     }
@@ -58,7 +73,7 @@
       }).join("\n");
     }
     function clear() { events = []; save(); if (onChange) onChange(); }
-    return { log: log, text: text, clear: clear,
+    return { log: log, text: text, clear: clear, page: PAGE,
              count: function () { return events.length; },
              all: function () { return events.slice(); },
              setOnChange: function (f) { onChange = f; } };
@@ -73,7 +88,7 @@
     let nav = "", ua = "";
     try { const n = performance.getEntriesByType("navigation")[0]; nav = n ? n.type : ""; } catch (e) { /* none */ }
     try { ua = String(navigator.userAgent || "").slice(0, 160); } catch (e) { /* none */ }
-    diag.log("chat_js_loaded", { prior_events: diag.count(), nav: nav, visibility: vis(), ua: ua });
+    diag.log("chat_js_loaded", { page: diag.page, prior_events: diag.count(), nav: nav, visibility: vis(), ua: ua });
     on(document, "visibilitychange", function () { diag.log("visibilitychange", { state: vis() }); });
     on(document, "freeze", function () { diag.log("freeze"); });
     on(document, "resume", function () { diag.log("resume"); });
