@@ -1,10 +1,12 @@
-from psycopg.errors import UniqueViolation, UndefinedColumn
+from psycopg import Error as DbError
+from psycopg.errors import UniqueViolation
 from flask import Blueprint, jsonify, request
 
 import db
 
 bp = Blueprint("counties", __name__)
 VERIFICATIONS = ("not verified", "operator report", "sourced")
+_ready = False
 
 
 def _err(message, status):
@@ -44,10 +46,25 @@ def _number(value, whole):
     return number
 
 
-def save_candidate(origin, radius, name, state, distance_miles, acreage_min, acreage_max, notes, verification):
-    """The only county write. The page and any later Qalo tool both call this."""
+def ensure_columns():
+    """Add the county columns on first use. Safe to repeat. No separate init step."""
+    global _ready
+    if _ready:
+        return
     if not db.enabled():
         raise RuntimeError("Database not connected")
+    for sql in (
+        "ALTER TABLE counties ADD COLUMN IF NOT EXISTS origin_label TEXT",
+        "ALTER TABLE counties ADD COLUMN IF NOT EXISTS radius_label TEXT",
+        "ALTER TABLE counties ADD COLUMN IF NOT EXISTS verification TEXT",
+    ):
+        db.execute(sql)
+    _ready = True
+
+
+def save_candidate(origin, radius, name, state, distance_miles, acreage_min, acreage_max, notes, verification):
+    """The only county write. The page and any later Qalo tool both call this."""
+    ensure_columns()
     origin = _text(origin, 80)
     radius = _text(radius, 40)
     name = _text(name, 80)
@@ -90,22 +107,16 @@ def save_candidate(origin, radius, name, state, distance_miles, acreage_min, acr
             return dict(cur.fetchone())
     except UniqueViolation:
         raise FileExistsError("That county is already recorded. It was not overwritten.") from None
-    except UndefinedColumn:
-        raise RuntimeError("County Discovery columns are missing. Run database init.") from None
 
 
 def list_candidates():
-    if not db.enabled():
-        raise RuntimeError("Database not connected")
-    try:
-        return db.query("""
-            SELECT id, name, state, distance_miles, acreage_min, acreage_max,
-                   research_status, notes, origin_label, radius_label, verification, created_at
-              FROM counties
-             ORDER BY created_at DESC, id DESC
-        """)
-    except UndefinedColumn:
-        raise RuntimeError("County Discovery columns are missing. Run database init.") from None
+    ensure_columns()
+    return db.query("""
+        SELECT id, name, state, distance_miles, acreage_min, acreage_max,
+               research_status, notes, origin_label, radius_label, verification, created_at
+          FROM counties
+         ORDER BY created_at DESC, id DESC
+    """)
 
 
 @bp.get("/api/counties")
@@ -114,6 +125,8 @@ def api_list():
         return jsonify({"counties": list_candidates()})
     except RuntimeError as exc:
         return _err(str(exc), 503)
+    except DbError:
+        return _err("Could not read the county sheet.", 503)
 
 
 @bp.post("/api/counties")
@@ -131,4 +144,6 @@ def api_save():
         return _err(str(exc), 409)
     except RuntimeError as exc:
         return _err(str(exc), 503)
+    except DbError:
+        return _err("Could not save the county.", 503)
     return jsonify({"county": row}), 201
