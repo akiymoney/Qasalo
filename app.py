@@ -16,6 +16,7 @@ import gm
 import crm
 import csvtools
 import seed
+import counties
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
@@ -144,6 +145,7 @@ def logout():
 
 
 app.register_blueprint(crm.bp)
+app.register_blueprint(counties.bp)
 csvtools.init_app(app)  # CSV upload, cleaning and download routes
 
 
