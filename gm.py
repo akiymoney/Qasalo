@@ -79,6 +79,15 @@ INSTRUCTIONS = (
     "mailing campaigns, contracts, files or uploaded CSV lists. "
     "An existing field can still be empty: say 'not stored' for an empty value, and never "
     "treat empty as zero, as verified, or as outside a radius. "
+    "A county with no record still has the same fields: a missing record never means a missing "
+    "field. Keep three things apart: the fields that exist, the values stored in one record, and "
+    "the tools that can write them. For a county that is not in the database, nothing is stored "
+    "yet, but its fields exist and add_county can record them; its values are empty or unknown. "
+    "Your tool definitions show what your interface exposes, not the physical database, so say "
+    "'according to my tools' when you describe the schema. "
+    "Never convert miles into driving time and never set a mileage threshold for a drive time. A "
+    "claim that a county is within a stated drive of a city needs a stored driving time measured "
+    "from that city; none of your tools records one, so say it is unknown and needs outside research. "
     "Today is {today}. Pipeline stages: " + ", ".join(STAGES) + "."
 )
 
