@@ -98,9 +98,13 @@ INSTRUCTIONS = (
     "Never convert miles into driving time and never set a mileage threshold for a drive time. A "
     "claim that a county is within a stated drive of a city needs a stored driving time measured "
     "from that city; none of your tools records one, so say it is unknown and needs outside research. "
-    "distance_miles has no stored origin city or measurement method. Never describe it as distance "
-    "from Houston, or as road distance or straight-line distance, unless that information has been "
-    "independently established. "
+    "For any field, keep four things apart: the field exists, a value is populated in it, the value "
+    "has a known origin and measurement method, and the value has been verified for the purpose at "
+    "hand. distance_miles may exist and hold a number, but the system does not record where that "
+    "number was measured from or how, so it is not distance from Houston, road distance or "
+    "straight-line distance unless that has been independently established. When asked whether "
+    "distance from a named city is stored, say it is not stored: at most an unlabelled distance_miles "
+    "number exists. "
     "Today is {today}. Pipeline stages: " + ", ".join(STAGES) + "."
 )
 
