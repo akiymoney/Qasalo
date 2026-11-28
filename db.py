@@ -90,10 +90,6 @@ CREATE TABLE IF NOT EXISTS counties (
     UNIQUE (name, state)
 );
 
-ALTER TABLE counties ADD COLUMN IF NOT EXISTS origin_label TEXT;
-ALTER TABLE counties ADD COLUMN IF NOT EXISTS radius_label TEXT;
-ALTER TABLE counties ADD COLUMN IF NOT EXISTS verification TEXT;
-
 -- Owner-level fields: relationship status and Do Not Contact live here only
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS entity_type TEXT;
 ALTER TABLE sellers ADD COLUMN IF NOT EXISTS relationship_status TEXT;
@@ -211,7 +207,7 @@ CREATE TABLE IF NOT EXISTS files (
 -- Active names are unique, including root rows where the parent id is NULL.
 -- Create the index when missing. Replace an older index once if it lacks
 -- NULLS NOT DISTINCT. Leave a correct index untouched on later startups.
-DO \[ DECLARE
+DO $$ DECLARE
     folder_ok boolean;
     file_ok boolean;
 BEGIN
@@ -254,7 +250,7 @@ BEGIN
             ON files (folder_id, name) NULLS NOT DISTINCT
             WHERE archived_at IS NULL;
     END IF;
-END \];
+END $$;
 
 CREATE TABLE IF NOT EXISTS file_versions (
     id              SERIAL PRIMARY KEY,
@@ -268,16 +264,16 @@ CREATE TABLE IF NOT EXISTS file_versions (
 );
 
 CREATE OR REPLACE FUNCTION prevent_version_mutation()
-RETURNS TRIGGER AS \[ BEGIN
+RETURNS TRIGGER AS $$ BEGIN
     RAISE EXCEPTION 'file_versions records are immutable';
-END; \] LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_file_versions_immutable ON file_versions;
 CREATE TRIGGER trg_file_versions_immutable
     BEFORE UPDATE OR DELETE ON file_versions
     FOR EACH ROW EXECUTE FUNCTION prevent_version_mutation();
 
-DO \[ BEGIN
+DO $$ BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.table_constraints
         WHERE constraint_name = 'fk_files_current_version'
@@ -286,10 +282,10 @@ DO \[ BEGIN
             ADD CONSTRAINT fk_files_current_version
             FOREIGN KEY (current_version_id) REFERENCES file_versions(id);
     END IF;
-END \];
+END $$;
 
 CREATE OR REPLACE FUNCTION check_current_version_belongs()
-RETURNS TRIGGER AS \[ BEGIN
+RETURNS TRIGGER AS $$ BEGIN
     IF NEW.current_version_id IS NOT NULL THEN
         IF NOT EXISTS (
             SELECT 1 FROM file_versions
@@ -299,7 +295,7 @@ RETURNS TRIGGER AS \[ BEGIN
         END IF;
     END IF;
     RETURN NEW;
-END; \] LANGUAGE plpgsql;
+END; $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_files_current_version ON files;
 CREATE TRIGGER trg_files_current_version
