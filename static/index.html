@@ -142,31 +142,6 @@
       <p class="live-note" id="live-note" hidden></p>
     </section>
 
-    <section class="card glass" id="county-discovery">
-      <div class="section-head">
-        <h3>County Discovery</h3>
-        <span class="demo-tag">Candidate only</span>
-      </div>
-      <form id="county-form" style="display:grid; gap:8px; margin:12px 0;">
-        <input name="origin" required placeholder="Origin city" maxlength="80" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="radius" required placeholder="Radius, as you would say it" maxlength="40" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="name" required placeholder="County" maxlength="80" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="state" required placeholder="ST" maxlength="2" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="distance_miles" inputmode="numeric" placeholder="Distance in miles, if known" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="acreage_min" inputmode="decimal" placeholder="Acreage min, if known" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <input name="acreage_max" inputmode="decimal" placeholder="Acreage max, if known" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <select name="verification" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-          <option value="not verified">Not verified</option>
-          <option value="operator report">Operator report</option>
-          <option value="sourced">Sourced</option>
-        </select>
-        <input name="notes" placeholder="Source, or what you noticed" maxlength="2000" style="width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(20,32,74,0.2);">
-        <button class="btn" type="submit">Save candidate</button>
-      </form>
-      <p id="county-message"></p>
-      <ul id="county-list" style="padding-left:18px; line-height:1.45;"></ul>
-    </section>
-
     <!-- Old demo department tiles: hidden, kept only so existing scripts still find #departments -->
     <section class="section" hidden>
       <div class="dept-grid" id="departments"></div>
@@ -245,47 +220,5 @@
   <script src="/static/js/app.js"></script>
   <script src="/static/js/chat.js"></script>
   <script src="/static/js/dashboard.js"></script>
-  <script>
-  (function () {
-    var form = document.getElementById("county-form");
-    var list = document.getElementById("county-list");
-    var message = document.getElementById("county-message");
-    function show(row) {
-      var item = document.createElement("li");
-      var band = row.acreage_min == null ? "acreage not verified" : (row.acreage_min + "–" + row.acreage_max + " acres");
-      var miles = row.distance_miles == null ? "distance not verified" : (row.distance_miles + " miles");
-      item.textContent = row.name + ", " + row.state + " · " + (row.origin_label || "") + " · " + (row.radius_label || "") + " · " + miles + " · " + band + " · " + row.verification + " · " + row.research_status;
-      return item;
-    }
-    function load() {
-      fetch("/api/counties").then(function (res) {
-        return res.json().then(function (body) { return { ok: res.ok, body: body }; });
-      }).then(function (result) {
-        list.replaceChildren();
-        if (!result.ok) {
-          message.textContent = result.body.error || "Could not load counties.";
-          return;
-        }
-        (result.body.counties || []).forEach(function (row) { list.appendChild(show(row)); });
-      });
-    }
-    form.addEventListener("submit", function (event) {
-      event.preventDefault();
-      var data = Object.fromEntries(new FormData(form));
-      fetch("/api/counties", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data)
-      }).then(function (res) {
-        return res.json().then(function (body) { return { ok: res.ok, body: body }; });
-      }).then(function (result) {
-        message.textContent = result.ok ? "Saved as Candidate. Nothing was mailed or approved." : (result.body.error || "Not saved.");
-        if (result.ok) form.reset();
-        load();
-      });
-    });
-    load();
-  })();
-  </script>
 </body>
 </html>
