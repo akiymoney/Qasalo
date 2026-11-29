@@ -430,7 +430,11 @@ TOOL_FUNCS = {
     "daily_briefing": daily_briefing,
 }
 for _kind in crm.BUILDERS:
-    TOOL_FUNCS[_kind] = (lambda ctx, _k=_kind, **kw: crm.prepare(ctx, _k, **kw))
+    TOOL_FUNCS[_kind] = (
+        lambda ctx, _k=_kind, **kw: crm.prepare(
+            ctx, _k, **{k: v for k, v in kw.items() if k != "kind"}
+        )
+    )
 
 TOOLS = [
     _tool("search_properties", "Find properties. Returns total_matches and up to 15 rows.",
