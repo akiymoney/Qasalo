@@ -492,17 +492,31 @@ TOOLS = [
 ]
 
 
+def _log_tool(name, result):
+    if isinstance(result, dict) and result.get("error"):
+        outcome = "error"
+    elif isinstance(result, dict) and result.get("status") == "awaiting_owner_confirmation":
+        outcome = "prepared"
+    else:
+        outcome = "ok"
+    print("GM_TOOL name=%s outcome=%s" % (name, outcome), flush=True)
+
+
 def run_tool(name, args, ctx):
     func = TOOL_FUNCS.get(name)
     if not func:
-        return {"error": "unknown tool"}
+        res = {"error": "unknown tool"}
+        _log_tool(name, res)
+        return res
     args = {k: v for k, v in (args or {}).items() if v is not None}
     try:
-        return func(ctx, **args)
+        res = func(ctx, **args)
     except TypeError:
-        return {"error": "invalid arguments"}
+        res = {"error": "invalid arguments"}
     except Exception as exc:
-        return {"error": str(exc)[:200]}
+        res = {"error": str(exc)[:200]}
+    _log_tool(name, res)
+    return res
 
 
 # ---------- Model adapter + tool loop ----------
@@ -515,6 +529,11 @@ def _finish(text, ctx):
         except Exception as exc:
             text += " (I couldn't prepare the confirmation: %s)" % str(exc)[:120]
     return text, cards
+
+
+def _prepared_reply(pending):
+    summaries = "; ".join(item["summary"] for item in pending)
+    return "Prepared: %s. Awaiting your confirmation before anything is saved." % summaries
 
 
 def answer(history):
@@ -570,6 +589,7 @@ def answer(history):
             text = (msg.get("content") or "").strip() or "I don't have an answer for that."
             return _finish(text, ctx)
 
+        pending_before = len(ctx["pending"])
         msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
         for c in calls:
             try:
@@ -579,5 +599,8 @@ def answer(history):
             result = run_tool(c["function"]["name"], args, ctx)
             msgs.append({"role": "tool", "tool_call_id": c["id"],
                          "content": json.dumps(result, default=str)})
+
+        if len(ctx["pending"]) > pending_before:
+            return _finish(_prepared_reply(ctx["pending"]), ctx)
 
     return _finish("That took too many steps. Try a simpler request.", ctx)
