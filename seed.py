@@ -1,3 +1,4 @@
+import os
 import db
 from sample_data import PROPERTIES, SELLERS
 
@@ -48,10 +49,15 @@ SELECT p.owner_id, p.id, 100, COALESCE(p.updated, CURRENT_DATE), 'legacy_migrati
 _done = False
 
 
+def demo_seeding_enabled():
+    """Explicit developer opt-in required to seed fictional sample records."""
+    return os.environ.get("QASALO_SEED_DEMO", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def ensure_seeded():
-    """Create tables, load fictional records if empty, backfill foundation data."""
+    """Optionally load fictional records if explicitly enabled via QASALO_SEED_DEMO=1."""
     global _done
-    if _done or not db.enabled():
+    if _done or not db.enabled() or not demo_seeding_enabled():
         return
     db.init_db()
     rows = db.query("SELECT COUNT(*) AS n FROM sellers")
