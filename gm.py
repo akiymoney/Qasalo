@@ -596,17 +596,23 @@ def answer(history):
             return _finish(text, ctx)
 
         pending_before = len(ctx["pending"])
+        failed_write_err = None
         msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
         for c in calls:
             try:
                 args = json.loads(c["function"].get("arguments") or "{}")
             except ValueError:
                 args = {}
-            result = run_tool(c["function"]["name"], args, ctx)
+            tool_name = c["function"]["name"]
+            result = run_tool(tool_name, args, ctx)
+            if tool_name in crm.BUILDERS and isinstance(result, dict) and result.get("error"):
+                failed_write_err = result["error"]
             msgs.append({"role": "tool", "tool_call_id": c["id"],
                          "content": json.dumps(result, default=str)})
 
         if len(ctx["pending"]) > pending_before:
             return _finish(_prepared_reply(ctx["pending"]), ctx)
+        if failed_write_err is not None:
+            return _finish("Couldn't prepare that change: %s" % str(failed_write_err)[:200], ctx)
 
     return _finish("That took too many steps. Try a simpler request.", ctx)
