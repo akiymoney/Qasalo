@@ -493,6 +493,14 @@ def cancel_pending_action(ctx, batch_id=None):
     return crm.cancel_pending_batch(batch_id)
 
 
+def inspect_reset_state(ctx):
+    """Read-only counts for RESET_TABLES and File Manager tables plus latest reset audit entry."""
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    return crm.inspect_reset_and_file_state()
+
+
 def _top(sql, params=None):
     """Run a query that ends with COUNT(*) OVER() AS total; return {total, rows}."""
     rows = db.query(sql, params)
@@ -577,6 +585,7 @@ TOOL_FUNCS = {
     "list_tasks": list_tasks,
     "list_pending_confirmations": list_pending_confirmations,
     "cancel_pending_action": cancel_pending_action,
+    "inspect_reset_state": inspect_reset_state,
     "daily_briefing": daily_briefing,
 }
 
@@ -655,6 +664,11 @@ TOOLS = [
           "batch_id and resulting status. Never calls prepare_crm_reset.",
           {"batch_id": STR},
           ["batch_id"]),
+    _tool("inspect_reset_state",
+          "Strictly read-only check of current row counts for all 10 RESET_TABLES, "
+          "all 4 File Manager tables, and the latest reset_crm audit_log entry "
+          "(including timestamp and batch ID). Takes no arguments and modifies nothing.",
+          {}),
     _tool("daily_briefing",
           "Everything needing the owner's attention today in one read-only call: overdue "
           "tasks, tasks due today, sellers who responded in the last 7 days with no open "
