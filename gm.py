@@ -10,17 +10,22 @@ import crm
 from crm import STAGES
 from sample_data import PROPERTIES, SELLERS
 
-API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
-MODEL = (
+
+def _clean_env(val):
+    return (val or "").replace("\u200b", "").replace("\ufeff", "").strip()
+
+
+API_KEY = _clean_env(os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY"))
+MODEL = _clean_env(
     os.environ.get("LLM_MODEL")
     or os.environ.get("GROQ_MODEL")
     or "openai/gpt-oss-120b"
 )
-BASE_URL = (
+BASE_URL = _clean_env(
     os.environ.get("LLM_BASE_URL")
     or os.environ.get("GROQ_BASE_URL")
     or "https://api.groq.com/openai/v1"
-)
+).rstrip("/")
 DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
@@ -42,9 +47,12 @@ INSTRUCTIONS = (
     "'Friday' to YYYY-MM-DD using today's date. Use get_history to recall past notes "
     "and tasks. "
     "For open tasks, follow-ups, to-dos or overdue items, call list_tasks. A task is "
-    "overdue when its due date is before today. To mark a task done, first call list_tasks "
-    "to get its id, then call complete_task with that id. Never guess a task id; if "
-    "several tasks could match, ask which one. "
+    "overdue when its due date is before today and done is false. To check a specific task "
+    "by id or verify whether a task is completed, call list_tasks with task_id (or "
+    "include_done=true) and read its done field; never infer completion merely from absence "
+    "in open tasks. To mark a task done, first call list_tasks to get its id, then call "
+    "complete_task with that id. Never guess a task id; if several tasks could match, ask "
+    "which one. "
     "For 'what needs my attention', 'daily briefing' or 'morning briefing', call "
     "daily_briefing once and no other tool. Reply with a short briefing, most urgent "
     "first, one plain line per item with its id and name, and the section totals. Skip "
@@ -303,22 +311,32 @@ def get_history(ctx, seller_id=None, seller_name=None, property_id=None):
         wt.append("t.property_id = %s")
         params.append(property_id.upper())
     notes = db.query(
-        "SELECT a.created_at::date AS date, a.kind, a.property_id, a.note FROM activity a "
-        "WHERE " + " AND ".join(wa) + " ORDER BY a.id DESC LIMIT 10", params)
+        "SELECT a.created_at::date AS date, a.kind, a.seller_id, a.property_id, a.note "
+        "FROM activity a WHERE " + " AND ".join(wa) + " ORDER BY a.id DESC LIMIT 10", params)
     tasks = db.query(
-        "SELECT t.title, t.due, t.property_id FROM tasks t "
+        "SELECT t.id, t.title, t.due, t.done, t.seller_id, t.property_id FROM tasks t "
         "WHERE t.done = FALSE AND " + " AND ".join(wt) + " ORDER BY t.due LIMIT 10", params)
     return {"notes": notes, "open_tasks": tasks}
 
 
 def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
-               seller_name=None, property_id=None):
-    """Open (not done) tasks with ids, soonest due first."""
+               seller_name=None, property_id=None, task_id=None,
+               include_done=False):
+    """Tasks with ids, soonest due first. Open only unless include_done=True or task_id is given."""
     if not db.enabled():
         return {"error": "Tasks need the database, which is not connected."}
-    where, params = ["t.done = FALSE"], []
+    where, params = [], []
+    if task_id is not None:
+        try:
+            tid = int(task_id)
+        except (TypeError, ValueError):
+            return {"error": "task_id must be an integer."}
+        where.append("t.id = %s")
+        params.append(tid)
+    elif not include_done:
+        where.append("t.done = FALSE")
     if overdue_only:
-        where.append("t.due IS NOT NULL AND t.due < CURRENT_DATE")
+        where.append("t.done = FALSE AND t.due IS NOT NULL AND t.due < CURRENT_DATE")
     if due_by:
         try:
             datetime.date.fromisoformat(str(due_by)[:10])
@@ -335,16 +353,21 @@ def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
     if property_id:
         where.append("t.property_id = %s")
         params.append(str(property_id).upper())
-    clause = " WHERE " + " AND ".join(where)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     total = db.query("SELECT COUNT(*) AS n FROM tasks t" + clause, params)[0]["n"]
     rows = db.query(
-        "SELECT t.id, t.title, t.due, t.property_id, t.seller_id, s.name AS seller_name, "
-        "(t.due IS NOT NULL AND t.due < CURRENT_DATE) AS overdue "
+        "SELECT t.id, t.title, t.due, t.done, t.property_id, t.seller_id, "
+        "s.name AS seller_name, "
+        "(NOT t.done AND t.due IS NOT NULL AND t.due < CURRENT_DATE) AS overdue "
         "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id"
         + clause + " ORDER BY t.due NULLS LAST, t.id LIMIT 25",
         params,
     )
-    return {"total_open": total, "rows": rows}
+    return {
+        "total_matches": total,
+        "total_open": sum(1 for r in rows if not r["done"]),
+        "rows": rows,
+    }
 
 
 def _top(sql, params=None):
@@ -454,10 +477,13 @@ TOOLS = [
     _tool("get_history", "Past notes and open tasks for a seller and/or property.",
           dict(SELLER_REF, property_id=STR)),
     _tool("list_tasks",
-          "List open (not done) tasks with their ids, soonest due first. overdue_only = "
-          "due before today. due_by = due on or before this date (YYYY-MM-DD). Optionally "
-          "filter by seller or property.",
-          dict(SELLER_REF, property_id=STR, overdue_only={"type": "boolean"}, due_by=STR)),
+          "List tasks with their ids and done status, soonest due first. Defaults to open "
+          "(done=false) tasks unless task_id is specified or include_done=true. overdue_only = "
+          "open tasks due before today. due_by = due on or before this date (YYYY-MM-DD). "
+          "Optionally filter by task_id, seller, or property.",
+          dict(SELLER_REF, property_id=STR, task_id={"type": "integer"},
+               include_done={"type": "boolean"}, overdue_only={"type": "boolean"},
+               due_by=STR)),
     _tool("daily_briefing",
           "Everything needing the owner's attention today in one read-only call: overdue "
           "tasks, tasks due today, sellers who responded in the last 7 days with no open "
