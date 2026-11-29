@@ -10,17 +10,17 @@ import crm
 from crm import STAGES
 from sample_data import PROPERTIES, SELLERS
 
-API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
+API_KEY = (os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")).strip()
 MODEL = (
     os.environ.get("LLM_MODEL")
     or os.environ.get("GROQ_MODEL")
     or "openai/gpt-oss-120b"
-)
+).strip()
 BASE_URL = (
     os.environ.get("LLM_BASE_URL")
     or os.environ.get("GROQ_BASE_URL")
     or "https://api.groq.com/openai/v1"
-)
+).strip().rstrip("/")
 DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
@@ -562,7 +562,8 @@ def answer(history):
         if r.status_code == 429:
             return "The free AI limit was reached. Wait a minute and try again.", []
         if r.status_code != 200:
-            return "The AI service returned an error (%d): %s" % (r.status_code, r.text[:200]), []
+            err = " ".join(r.text.split())[:200]
+            return "The AI service returned an error (%d): %s" % (r.status_code, err), []
 
         msg = r.json()["choices"][0]["message"]
         calls = msg.get("tool_calls")
