@@ -568,6 +568,17 @@ for _kind in crm.BUILDERS:
         lambda ctx, _k=_kind, **kw: _prepare_crm(ctx, _k, **kw)
     )
 
+
+def _prepare_crm_reset(ctx):
+    """Dedicated, argument-free tool. Deliberately NOT part of crm.BUILDERS or the loop above."""
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    return crm.prepare_reset(ctx)
+
+
+TOOL_FUNCS["prepare_crm_reset"] = _prepare_crm_reset
+
 TOOLS = [
     _tool("lookup_operating_module",
           "Read-only lookup of QASALO operating modules (00 through 07) and Huntsville "
@@ -628,6 +639,11 @@ TOOLS = [
                kind={"type": "string", "enum": crm.KINDS}), ["note"]),
     _tool("create_task", "PREPARE a follow-up task. due is YYYY-MM-DD.",
           dict(SELLER_REF, property_id=STR, title=STR, due=STR), ["title"]),
+    _tool("prepare_crm_reset",
+          "PREPARE the owner-only reset that permanently deletes ALL temporary CRM records. "
+          "Takes no arguments. Call it only when the owner explicitly asks to clear or reset the "
+          "CRM data. It only shows a confirmation card with the record counts; the owner must "
+          "type a phrase on the card to confirm. Never suggest it otherwise.", {}),
     _tool("complete_task",
           "PREPARE marking an open task complete (owner must confirm). task_id comes "
           "from list_tasks; never guess it.",
@@ -745,7 +761,7 @@ def answer(history):
                 args = {}
             tool_name = c["function"]["name"]
             result = run_tool(tool_name, args, ctx)
-            if tool_name in crm.BUILDERS and isinstance(result, dict) and result.get("error"):
+            if (tool_name in crm.BUILDERS or tool_name == "prepare_crm_reset") and isinstance(result, dict) and result.get("error"):
                 failed_write_err = result["error"]
             msgs.append({"role": "tool", "tool_call_id": c["id"],
                          "content": json.dumps(result, default=str)})
