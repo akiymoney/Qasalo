@@ -1,5 +1,4 @@
-// QASALO: department definitions and sample data.
-// ALL numbers here are demonstration data, not real operations.
+// QASALO: department metadata and UI shortcuts (no hardcoded operational numbers).
 
 const ICON_ATTR =
   'viewBox="0 0 24 24" fill="none" stroke="#14204a" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
@@ -33,78 +32,44 @@ const DEPARTMENTS = [
     name: "Research",
     desc: "Parcel and market research",
     color: "var(--blue)",
-    icon: ICONS.research,
-    progress: 72,
-    pending: 3
+    icon: ICONS.research
   },
   {
     id: "acquisitions",
     name: "Acquisitions",
     desc: "Evaluating and buying land",
     color: "var(--mint)",
-    icon: ICONS.acquisitions,
-    progress: 55,
-    pending: 2
+    icon: ICONS.acquisitions
   },
   {
     id: "outreach",
     name: "Outreach",
     desc: "First contact with owners",
     color: "var(--peach)",
-    icon: ICONS.outreach,
-    progress: 64,
-    pending: 5
+    icon: ICONS.outreach
   },
   {
     id: "seller",
     name: "Seller Relations",
     desc: "Conversations and follow-ups",
     color: "var(--coral)",
-    icon: ICONS.seller,
-    progress: 48,
-    pending: 4
+    icon: ICONS.seller
   },
   {
     id: "contracts",
     name: "Contracts",
     desc: "Offers, paperwork, closings",
     color: "var(--lavender)",
-    icon: ICONS.contracts,
-    progress: 38,
-    pending: 1
+    icon: ICONS.contracts
   },
   {
     id: "disposition",
     name: "Disposition",
     desc: "Marketing and selling parcels",
     color: "var(--teal)",
-    icon: ICONS.disposition,
-    progress: 30,
-    pending: 2
+    icon: ICONS.disposition
   }
 ];
-
-// Parcel pipeline (demo counts)
-const PIPELINE = [
-  { label: "Researched",     count: 120, color: "var(--blue)" },
-  { label: "Contacted",      count: 84,  color: "var(--peach)" },
-  { label: "Negotiating",    count: 31,  color: "var(--coral)" },
-  { label: "Under Contract", count: 12,  color: "var(--lavender)" },
-  { label: "Listed",         count: 9,   color: "var(--teal)" },
-  { label: "Sold",           count: 5,   color: "var(--mint)" }
-];
-
-// Dashboard charts (demo values)
-const LINE_CHART = {
-  labels: ["Jan", "Feb", "Mar", "Apr", "May", "Jun"],
-  values: [12, 28, 24, 46, 58, 72]
-};
-
-const BAR_CHART = DEPARTMENTS.map((d) => ({
-  label: d.name.split(" ")[0],
-  value: d.progress,
-  color: d.color
-}));
 
 // Shortcuts
 const SHORTCUTS = [
@@ -112,11 +77,4 @@ const SHORTCUTS = [
   { label: "Reports",   color: "var(--blue)",     icon: ICONS.reports },
   { label: "Search",    color: "var(--lavender)", icon: ICONS.search },
   { label: "Settings",  color: "var(--peach)",    icon: ICONS.settings }
-];
-
-// GM chat preview (visual only, no AI connected)
-const GM_CHAT = [
-  { from: "gm",  text: "This is a visual preview of the GM workspace. No AI is connected yet." },
-  { from: "you", text: "What needs my approval today?" },
-  { from: "gm",  text: "Sample reply: 17 demo items are waiting across 6 departments." }
 ];
