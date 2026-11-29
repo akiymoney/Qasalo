@@ -1,5 +1,5 @@
-// QASALO: interface rendering and interactions (visual prototype)
-// Department tiles are live now: see dashboard.js.
+// QASALO: interface rendering and interactions
+// Department tiles and pipeline read live from /api/dashboard via dashboard.js.
 
 (function () {
   const $ = (id) => document.getElementById(id);
@@ -15,59 +15,12 @@
 
   // ---------- Line chart ----------
   (function drawLine() {
-    const W = 300, H = 160, pad = 24;
-    const vals = LINE_CHART.values;
-    const max = Math.max(...vals);
-    const step = (W - pad * 2) / (vals.length - 1);
-    const pts = vals.map((v, i) => [
-      pad + i * step,
-      H - pad - (v / max) * (H - pad * 2)
-    ]);
-    const line = pts.map((p) => p.join(",")).join(" ");
-    const area = `${pad},${H - pad} ${line} ${pad + (vals.length - 1) * step},${H - pad}`;
-    const labels = pts
-      .map(
-        (p, i) =>
-          `<text x="${p[0]}" y="${H - 6}" font-size="9" text-anchor="middle" fill="#4a5680">${LINE_CHART.labels[i]}</text>`
-      )
-      .join("");
-    const dots = pts
-      .map((p) => `<circle cx="${p[0]}" cy="${p[1]}" r="3.5" fill="#6b4fd8"/>`)
-      .join("");
-    $("line-chart").innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
-        <defs>
-          <linearGradient id="areaFill" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0" stop-color="#3b6fe0" stop-opacity="0.35"/>
-            <stop offset="1" stop-color="#3b6fe0" stop-opacity="0"/>
-          </linearGradient>
-        </defs>
-        <line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="#14204a" stroke-opacity="0.15"/>
-        <polygon points="${area}" fill="url(#areaFill)"/>
-        <polyline points="${line}" fill="none" stroke="#3b6fe0" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
-        ${dots}${labels}
-      </svg>`;
+    $("line-chart").innerHTML = `<p class="cal-selected">No historical pipeline series available yet.</p>`;
   })();
 
   // ---------- Bar chart ----------
   (function drawBars() {
-    const W = 300, H = 160, pad = 24;
-    const n = BAR_CHART.length;
-    const slot = (W - pad * 2) / n;
-    const bw = slot * 0.6;
-    const bars = BAR_CHART.map((b, i) => {
-      const h = (b.value / 100) * (H - pad * 2);
-      const x = pad + i * slot + (slot - bw) / 2;
-      const y = H - pad - h;
-      return `
-        <rect x="${x}" y="${y}" width="${bw}" height="${h}" rx="5" fill="${b.color}" stroke="#14204a" stroke-opacity="0.12"/>
-        <text x="${x + bw / 2}" y="${H - 8}" font-size="8" text-anchor="middle" fill="#4a5680">${b.label}</text>`;
-    }).join("");
-    $("bar-chart").innerHTML = `
-      <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
-        <line x1="${pad}" y1="${H - pad}" x2="${W - pad}" y2="${H - pad}" stroke="#14204a" stroke-opacity="0.15"/>
-        ${bars}
-      </svg>`;
+    $("bar-chart").innerHTML = `<p class="cal-selected">No department activity series available yet.</p>`;
   })();
 
   // ---------- Calendar ----------
@@ -96,7 +49,7 @@
     }
     $("calendar").innerHTML = html;
     $("cal-selected").textContent = selected
-      ? `Selected: ${MONTHS[selected.m]} ${selected.d}, ${selected.y} (no events: demo calendar)`
+      ? `Selected: ${MONTHS[selected.m]} ${selected.d}, ${selected.y} (Calendar is not connected to live tasks yet.)`
       : "Tap a date to select it.";
   }
 
@@ -118,13 +71,9 @@
   });
   renderCalendar();
 
-  // ---------- GM chat panel (visual only) ----------
+  // ---------- GM chat panel ----------
   const panel = $("chat-panel");
   const overlay = $("chat-overlay");
-
-  $("chat-body").innerHTML = GM_CHAT.map(
-    (m) => `<div class="msg ${m.from}">${m.text}</div>`
-  ).join("");
 
   function openChat() {
     panel.classList.add("open");
