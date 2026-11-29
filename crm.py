@@ -411,6 +411,78 @@ def prepare_reset(ctx):
     }
 
 
+def list_pending_batches(include_expired=False, limit=25):
+    """Read-only inspection of pending_actions batches. Never mutates or deletes rows."""
+    if not db.enabled():
+        return {"error": "The database is not connected."}
+    try:
+        lim = max(1, min(int(limit or 25), 50))
+    except (TypeError, ValueError):
+        lim = 25
+
+    where = "" if include_expired else (
+        "WHERE status = 'pending' AND created_at > now() - interval '30 minutes'"
+    )
+    rows = db.query(
+        "SELECT id, status, created_at, "
+        "(status = 'pending' AND created_at <= now() - interval '30 minutes') AS is_expired, "
+        "GREATEST(0, EXTRACT(EPOCH FROM ((created_at + interval '30 minutes') - now()))::int) AS expires_in_seconds, "
+        "actions "
+        "FROM pending_actions "
+        + where + " ORDER BY created_at DESC LIMIT %s",
+        (lim,),
+    )
+    counts_row = db.query(
+        "SELECT "
+        "COUNT(*) FILTER (WHERE status = 'pending' AND created_at > now() - interval '30 minutes') AS active_total, "
+        "COUNT(*) FILTER (WHERE status = 'pending' AND created_at <= now() - interval '30 minutes') AS expired_total "
+        "FROM pending_actions"
+    )[0]
+
+    batches = []
+    active_reset_batches = 0
+    for r in rows:
+        raw_actions = r.get("actions") or []
+        if isinstance(raw_actions, str):
+            try:
+                raw_actions = json.loads(raw_actions)
+            except ValueError:
+                raw_actions = []
+        items = []
+        has_reset = False
+        for idx, item in enumerate(raw_actions):
+            act = item.get("action") if isinstance(item, dict) else {}
+            atype = act.get("type") if isinstance(act, dict) else "unknown"
+            if atype == "reset_crm":
+                has_reset = True
+            items.append({
+                "index": idx,
+                "action_type": atype,
+                "summary": item.get("summary") if isinstance(item, dict) else "",
+            })
+        eff_status = "expired" if r.get("is_expired") else r.get("status")
+        if eff_status == "pending" and has_reset:
+            active_reset_batches += 1
+        batches.append({
+            "batch_id": r["id"],
+            "status": eff_status,
+            "raw_status": r.get("status"),
+            "created_at": str(r.get("created_at")),
+            "expires_in_seconds": int(r["expires_in_seconds"]) if eff_status == "pending" else 0,
+            "action_count": len(items),
+            "contains_reset": has_reset,
+            "actions": items,
+        })
+
+    return {
+        "active_pending_batches": int(counts_row["active_total"]),
+        "expired_pending_batches": int(counts_row["expired_total"]),
+        "active_reset_batches_in_view": active_reset_batches,
+        "approval_scope": "Each confirmation card targets exactly one batch_id; confirming or cancelling a card affects only that single batch_id.",
+        "batches": batches,
+    }
+
+
 def store_pending(pending):
     token = secrets.token_urlsafe(9)
     db.execute("INSERT INTO pending_actions (id, actions) VALUES (%s, %s)",
