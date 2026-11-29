@@ -15,10 +15,26 @@ import db
 import gm
 import crm
 import csvtools
-import seed
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+_schema_ready = False
+
+
+def _init_schema_on_startup():
+    """Initialize database schema independently of demo seeding."""
+    global _schema_ready
+    _schema_ready = False
+    if not db.enabled():
+        return
+    try:
+        db.init_db()
+        _schema_ready = True
+    except Exception:
+        app.logger.exception("database schema initialization failed at startup")
+
+
+_init_schema_on_startup()
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SECURE=True,
@@ -265,8 +281,10 @@ def dashboard():
     if not db.enabled():
         return _json({"state": "unavailable", "reason": "Database not connected",
                       "tiles": None, "pipeline": None, "as_of": _utc_now()}, 503)
+    if not _schema_ready:
+        return _json({"state": "unavailable", "reason": "Database schema unavailable",
+                      "tiles": None, "pipeline": None, "as_of": _utc_now()}, 503)
     try:
-        seed.ensure_seeded()
         s = db.dashboard_summary()
     except Exception:
         app.logger.exception("dashboard query failed")
