@@ -511,8 +511,8 @@ def run_tool(name, args, ctx):
     args = {k: v for k, v in (args or {}).items() if v is not None}
     try:
         res = func(ctx, **args)
-    except TypeError:
-        res = {"error": "invalid arguments"}
+    except TypeError as exc:
+        res = {"error": "invalid arguments: %s" % str(exc)[:160]}
     except Exception as exc:
         res = {"error": str(exc)[:200]}
     _log_tool(name, res)
