@@ -28,6 +28,13 @@ OPERATIONAL_DATA_TABLES = tuple(t for t in RESET_TABLES if t != "pending_actions
 RESET_PHRASE = "DELETE ALL CRM DATA"  # checked on the server; the model never supplies it
 _RESET_COUNT_SQL = " UNION ALL ".join(
     "SELECT '%s' AS t, COUNT(*) AS n FROM %s" % (t, t) for t in RESET_TABLES)
+_FILE_MANAGER_TABLES = ("folders", "files", "file_versions", "file_operations")
+_FILE_MANAGER_COUNT_SQL = " UNION ALL ".join(
+    "SELECT '%s' AS t, COUNT(*) AS n FROM %s" % (t, t) for t in _FILE_MANAGER_TABLES)
+_LATEST_RESET_AUDIT_SQL = (
+    "SELECT id, at, batch, action, target_table, target_id, summary "
+    "FROM audit_log WHERE action = 'reset_crm' ORDER BY at DESC, id DESC LIMIT 1"
+)
 COUNTY_STATUSES = ["Candidate", "Researching", "Approved", "Rejected"]
 COUNTY_FIELDS = {"research_status", "distance_miles", "acreage_min", "acreage_max", "notes"}
 
@@ -525,6 +532,61 @@ def inspect_pending_batches(limit=25):
             "Each batch_id is the authoritative confirmation/cancellation target for a card. "
             "Expired rows remain untouched in pending_actions and are excluded from active counts."
         ),
+    }
+
+
+def _extract_exact_counts(rows, expected_tables, label):
+    if not isinstance(rows, list):
+        raise ValueError("Invalid count result for %s." % label)
+    seen = {}
+    for r in rows:
+        t = r.get("t")
+        if t in seen:
+            raise ValueError("Duplicate count row for %s.%s." % (label, t))
+        if r.get("n") is None:
+            raise ValueError("Missing count value for %s.%s." % (label, t))
+        seen[t] = int(r["n"])
+    missing = [t for t in expected_tables if t not in seen]
+    if missing:
+        raise ValueError("Missing %s counts for: %s." % (label, ", ".join(missing)))
+    extra = [t for t in seen if t not in expected_tables]
+    if extra:
+        raise ValueError("Unexpected %s counts for: %s." % (label, ", ".join(extra)))
+    return {t: seen[t] for t in expected_tables}
+
+
+def inspect_reset_and_file_state():
+    """Read-only counts for RESET_TABLES and File Manager tables plus latest reset audit row."""
+    try:
+        reset_counts = _extract_exact_counts(
+            db.query(_RESET_COUNT_SQL), RESET_TABLES, "RESET_TABLES"
+        )
+        file_counts = _extract_exact_counts(
+            db.query(_FILE_MANAGER_COUNT_SQL), _FILE_MANAGER_TABLES, "File Manager tables"
+        )
+        audit_rows = db.query(_LATEST_RESET_AUDIT_SQL)
+    except Exception as exc:
+        return {"error": str(exc)[:200]}
+
+    latest_reset_audit = None
+    if audit_rows:
+        row = audit_rows[0]
+        latest_reset_audit = {
+            "id": row.get("id"),
+            "at": row.get("at"),
+            "batch": row.get("batch"),
+            "action": row.get("action"),
+            "target_table": row.get("target_table"),
+            "target_id": row.get("target_id"),
+            "summary": row.get("summary"),
+        }
+
+    return {
+        "reset_tables": reset_counts,
+        "operational_data_total": sum(reset_counts[t] for t in OPERATIONAL_DATA_TABLES),
+        "file_manager_tables": file_counts,
+        "latest_reset_audit": latest_reset_audit,
+        "read_only": True,
     }
 
 
