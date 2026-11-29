@@ -293,8 +293,15 @@
     const title = document.createElement("div");
     title.textContent = c.destructive ? "Please confirm destructive reset" : "Please confirm";
     title.style.fontWeight = "700";
-    title.style.marginBottom = "6px";
+    title.style.marginBottom = "2px";
     card.appendChild(title);
+
+    if (c.id) {
+      const batchRow = document.createElement("div");
+      batchRow.textContent = "Batch ID: " + c.id;
+      batchRow.style.cssText = "margin:0 0 6px;font-size:0.74rem;opacity:0.75;font-family:monospace;";
+      card.appendChild(batchRow);
+    }
 
     (c.lines || []).forEach(function (t) {
       const row = document.createElement("div");
