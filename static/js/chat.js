@@ -579,7 +579,7 @@
     }
   }
 
-  add("assistant", "Hi, I'm Qalo, the QASALO General Manager. I work with fictional sample records only. Try: \"Any new sellers?\" or \"I spoke with Gus about P009, he'll sell for $7,500. Record it and remind me Friday.\" Tap the paperclip to clean a CSV list.");
+  add("assistant", "Hi, I'm Qalo, the QASALO General Manager. Ask about your live CRM records or operating modules, or tell me what change to prepare. Tap the paperclip to clean a CSV list.");
 
   async function send() {
     const text = input.value.trim();
