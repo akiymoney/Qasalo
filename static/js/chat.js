@@ -288,9 +288,10 @@
   }
 
   function addConfirm(c) {
-    const card = cardShell("#fff8e6", "rgba(180,120,0,0.4)");
+    const card = cardShell(c.destructive ? "#fdeceb" : "#fff8e6",
+                           c.destructive ? "rgba(179,38,30,0.45)" : "rgba(180,120,0,0.4)");
     const title = document.createElement("div");
-    title.textContent = "Please confirm";
+    title.textContent = c.destructive ? "Please confirm destructive reset" : "Please confirm";
     title.style.fontWeight = "700";
     title.style.marginBottom = "6px";
     card.appendChild(title);
@@ -301,6 +302,27 @@
       row.style.margin = "3px 0";
       card.appendChild(row);
     });
+    (c.detail || []).forEach(function (d) {
+      const row = document.createElement("div");
+      row.textContent = "  - " + d;
+      row.style.cssText = "margin:2px 0 2px 10px;font-size:0.78rem;opacity:0.85;";
+      card.appendChild(row);
+    });
+
+    let typedInput = null;
+    if (c.phrase) {
+      const hint = document.createElement("div");
+      hint.textContent = "Type \"" + c.phrase + "\" to enable Confirm:";
+      hint.style.cssText = "margin:8px 0 4px;font-size:0.8rem;font-weight:600;color:#b3261e;";
+      card.appendChild(hint);
+      typedInput = document.createElement("input");
+      typedInput.type = "text";
+      typedInput.placeholder = c.phrase;
+      typedInput.style.cssText =
+        "width:100%;font:inherit;font-size:0.82rem;padding:6px 10px;border-radius:8px;" +
+        "border:1px solid rgba(179,38,30,0.45);background:#fff;";
+      card.appendChild(typedInput);
+    }
 
     const actions = document.createElement("div");
     actions.style.display = "flex";
@@ -311,6 +333,7 @@
     yes.type = "button";
     yes.className = "btn";
     yes.textContent = "Confirm";
+    if (c.phrase) yes.disabled = true;
     const no = document.createElement("button");
     no.type = "button";
     no.textContent = "Cancel";
@@ -320,6 +343,12 @@
     actions.appendChild(no);
     card.appendChild(actions);
 
+    if (typedInput) {
+      typedInput.addEventListener("input", function () {
+        yes.disabled = typedInput.value.trim() !== c.phrase;
+      });
+    }
+
     const result = document.createElement("div");
     result.style.marginTop = "8px";
     result.style.fontWeight = "600";
@@ -328,12 +357,15 @@
     async function decide(decision) {
       yes.disabled = true;
       no.disabled = true;
+      if (typedInput) typedInput.disabled = true;
       let msg;
       try {
+        const payload = { id: c.id, decision: decision };
+        if (typedInput) payload.typed = typedInput.value.trim();
         const res = await fetch("/api/confirm", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: c.id, decision: decision })
+          body: JSON.stringify(payload)
         });
         const data = await res.json();
         msg = data.message || "No response.";
