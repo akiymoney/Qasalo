@@ -574,7 +574,18 @@ def _prepare_crm_reset(ctx):
     ok, err = _db_ready()
     if not ok:
         return {"error": err}
-    return crm.prepare_reset(ctx)
+    res = crm.prepare_reset(ctx)
+    if res.get("status") == "awaiting_owner_confirmation":
+        lines = ["%s: %d" % (t, res["counts_by_table"].get(t, 0)) for t in crm.RESET_TABLES]
+        res["reply_override"] = (
+            "Prepared operational CRM reset (%d operational records across 9 data tables; "
+            "pending_actions excluded from operational total).\n"
+            "Table counts: %s.\n"
+            "%s\n"
+            "Nothing is deleted until you confirm on the card."
+            % (res["operational_data_total"], ", ".join(lines), res["preserved"])
+        )
+    return res
 
 
 TOOL_FUNCS["prepare_crm_reset"] = _prepare_crm_reset
@@ -753,6 +764,7 @@ def answer(history):
 
         pending_before = len(ctx["pending"])
         failed_write_err = None
+        reply_override = None
         msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
         for c in calls:
             try:
@@ -761,13 +773,15 @@ def answer(history):
                 args = {}
             tool_name = c["function"]["name"]
             result = run_tool(tool_name, args, ctx)
+            if isinstance(result, dict) and result.get("reply_override"):
+                reply_override = result["reply_override"]
             if (tool_name in crm.BUILDERS or tool_name == "prepare_crm_reset") and isinstance(result, dict) and result.get("error"):
                 failed_write_err = result["error"]
             msgs.append({"role": "tool", "tool_call_id": c["id"],
                          "content": json.dumps(result, default=str)})
 
         if len(ctx["pending"]) > pending_before:
-            return _finish(_prepared_reply(ctx["pending"]), ctx)
+            return _finish(reply_override or _prepared_reply(ctx["pending"]), ctx)
         if failed_write_err is not None:
             return _finish("Couldn't prepare that change: %s" % str(failed_write_err)[:200], ctx)
 
