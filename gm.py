@@ -567,7 +567,8 @@ def answer(history):
             "max_completion_tokens": 700,
             "temperature": 0.1,
         }
-        if "gpt-oss" in MODEL:
+        
+        if "gpt-oss" in MODEL or "gemini" in MODEL.lower():
             payload["reasoning_effort"] = "low"
         url = BASE_URL + "/chat/completions"
         try:
