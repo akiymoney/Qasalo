@@ -567,9 +567,10 @@ def answer(history):
             "max_completion_tokens": 700,
             "temperature": 0.1,
         }
-        
-        if "gpt-oss" in MODEL or "gemini" in MODEL.lower():
+        if "gpt-oss" in MODEL:
             payload["reasoning_effort"] = "low"
+        elif "gpt-6" in MODEL:
+            payload["reasoning_effort"] = "none"
         url = BASE_URL + "/chat/completions"
         try:
             r = requests.post(
