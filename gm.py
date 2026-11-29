@@ -1,4 +1,5 @@
 import os
+import re
 import copy
 import json
 import datetime
@@ -30,12 +31,20 @@ DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
 SELLER_BY_ID = {s["id"]: s for s in SELLERS}
+MODULES_PATH = os.path.join(
+    os.path.dirname(__file__), "docs", "QASALO_Operating_Modules.md"
+)
 
 INSTRUCTIONS = (
     "You are Qalo, the General Manager of QASALO, a land-acquisition company. Your "
     "role is records librarian and CRM assistant. The user is the owner and CEO, your "
     "principal. Answer only from tool results and never invent records. The data is "
     "fictional sample data for now; say so if asked. "
+    "For questions concerning QASALO operating procedures, approved workflows, pipeline "
+    "stages, or the Huntsville baseline, call lookup_operating_module; clearly "
+    "distinguish operating-reference knowledge from live CRM evidence, never represent "
+    "an unapproved recommendation as an approved procedure, and never infer that an "
+    "action occurred merely because the operating reference describes it. "
     "You cannot change records directly. To add or change data, call the write tools "
     "(add_seller, update_seller, update_property, add_county, update_county, record_note, "
     "create_task, complete_task). "
@@ -123,6 +132,112 @@ INSTRUCTIONS = (
     "number exists. "
     "Today is {today}. Pipeline stages: " + ", ".join(STAGES) + "."
 )
+
+
+# ---------- Operating module reference reader ----------
+
+def _parse_operating_modules(raw_text):
+    """Split docs/QASALO_Operating_Modules.md into module/section records."""
+    parts = re.split(r"(?m)^(?=##\s+)", raw_text.strip())
+    sections = []
+    for part in parts:
+        chunk = part.strip()
+        if not chunk:
+            continue
+        lines = chunk.splitlines()
+        heading = lines[0].lstrip("#").strip()
+        mod_match = re.match(r"^(?:Module\s*)?(\d{1,2})\b", heading, re.IGNORECASE)
+        mod_id = mod_match.group(1).zfill(2) if mod_match else None
+        sections.append({
+            "module_id": mod_id,
+            "heading": heading,
+            "content": chunk,
+        })
+    return sections
+
+
+def lookup_operating_module(ctx, module_id=None, section=None, query=None):
+    """Read-only lookup of docs/QASALO_Operating_Modules.md by module, section, or query."""
+    if not os.path.exists(MODULES_PATH):
+        return {
+            "error": "Operating modules document not found at docs/QASALO_Operating_Modules.md."
+        }
+    with open(MODULES_PATH, "r", encoding="utf-8") as f:
+        sections = _parse_operating_modules(f.read())
+
+    if not sections:
+        return {"error": "Operating modules document is empty."}
+
+    catalog = [
+        {"module_id": s["module_id"], "heading": s["heading"]} for s in sections
+    ]
+
+    norm_mod = None
+    if module_id is not None and str(module_id).strip():
+        digits = re.sub(r"\D", "", str(module_id))
+        if digits:
+            norm_mod = digits.zfill(2)
+
+    if norm_mod and not section and not query:
+        matched = [s for s in sections if s["module_id"] == norm_mod]
+        return {
+            "source": "docs/QASALO_Operating_Modules.md",
+            "knowledge_tier": "Operating Reference / Approved Baseline",
+            "sections": [
+                {
+                    "module_id": s["module_id"],
+                    "heading": s["heading"],
+                    "content": s["content"][:6000],
+                }
+                for s in matched
+            ],
+            "available_sections": catalog,
+        }
+
+    sec_low = (section or "").strip().lower()
+    q_terms = [t.lower() for t in re.findall(r"[a-zA-Z0-9_-]{3,}", query or "")]
+
+    if not norm_mod and not sec_low and not q_terms:
+        return {
+            "source": "docs/QASALO_Operating_Modules.md",
+            "knowledge_tier": "Operating Reference / Approved Baseline",
+            "available_sections": catalog,
+        }
+
+    scored = []
+    for s in sections:
+        score = 0
+        h_low = s["heading"].lower()
+        c_low = s["content"].lower()
+        if norm_mod and s["module_id"] == norm_mod:
+            score += 20
+        if sec_low:
+            if sec_low in h_low:
+                score += 15
+            elif sec_low in c_low:
+                score += 6
+        for t in q_terms:
+            if t in h_low:
+                score += 5
+            score += min(c_low.count(t), 4)
+        if score > 0:
+            scored.append((score, s))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    top_sections = [
+        {
+            "module_id": s["module_id"],
+            "heading": s["heading"],
+            "content": s["content"][:6000],
+        }
+        for _, s in scored[:2]
+    ]
+    return {
+        "source": "docs/QASALO_Operating_Modules.md",
+        "knowledge_tier": "Operating Reference / Approved Baseline",
+        "sections": top_sections,
+        "available_sections": catalog,
+    }
 
 
 # ---------- Read tools (plain Python and SQL do the work) ----------
@@ -443,6 +558,7 @@ STR = {"type": "string"}
 SELLER_REF = {"seller_id": STR, "seller_name": STR}
 
 TOOL_FUNCS = {
+    "lookup_operating_module": lookup_operating_module,
     "search_properties": search_properties,
     "search_sellers": search_sellers,
     "list_counties": list_counties,
@@ -460,6 +576,10 @@ for _kind in crm.BUILDERS:
     )
 
 TOOLS = [
+    _tool("lookup_operating_module",
+          "Read-only lookup of QASALO operating modules (00 through 07) and Huntsville "
+          "baseline rules from docs/QASALO_Operating_Modules.md by module_id, section, or query.",
+          {"module_id": STR, "section": STR, "query": STR}),
     _tool("search_properties", "Find properties. Returns total_matches and up to 15 rows.",
           {"county": STR, "state": STR, "status": {"type": "string", "enum": STAGES},
            "min_acres": {"type": "number"}, "max_acres": {"type": "number"}}),
