@@ -68,6 +68,9 @@ INSTRUCTIONS = (
     "pending requests, call list_pending_confirmations; report each batch_id, status, "
     "created_at, action_types, and summaries, and state clearly that each batch_id is the "
     "authoritative confirmation/cancellation ID for its card. "
+    "When asked to cancel a specific pending batch by batch_id, call cancel_pending_action "
+    "with that exact batch_id; cancel only that batch, report its batch_id and resulting "
+    "status, and never call prepare_crm_reset for a cancellation request. "
     "You cannot send mail, make calls, make offers, sign contracts or take payments; "
     "say those need the owner's approval and are not built yet. If a field is not "
     "stored, say it is not stored. "
@@ -482,6 +485,14 @@ def list_pending_confirmations(ctx, limit=25):
     return crm.inspect_pending_batches(limit=limit)
 
 
+def cancel_pending_action(ctx, batch_id=None):
+    """Cancel a single pending confirmation batch by exact batch_id."""
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    return crm.cancel_pending_batch(batch_id)
+
+
 def _top(sql, params=None):
     """Run a query that ends with COUNT(*) OVER() AS total; return {total, rows}."""
     rows = db.query(sql, params)
@@ -565,6 +576,7 @@ TOOL_FUNCS = {
     "get_history": get_history,
     "list_tasks": list_tasks,
     "list_pending_confirmations": list_pending_confirmations,
+    "cancel_pending_action": cancel_pending_action,
     "daily_briefing": daily_briefing,
 }
 
@@ -637,6 +649,12 @@ TOOLS = [
           "action_types, and summaries). Reports active and expired pending requests without "
           "modifying any rows. Each batch_id is the authoritative ID for Confirm/Cancel.",
           {"limit": {"type": "integer"}}),
+    _tool("cancel_pending_action",
+          "Cancel a single pending confirmation batch by its exact batch_id. Cancels only "
+          "that batch using the existing status and 30-minute expiry rules, and returns the "
+          "batch_id and resulting status. Never calls prepare_crm_reset.",
+          {"batch_id": STR},
+          ["batch_id"]),
     _tool("daily_briefing",
           "Everything needing the owner's attention today in one read-only call: overdue "
           "tasks, tasks due today, sellers who responded in the last 7 days with no open "
