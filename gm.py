@@ -64,6 +64,10 @@ INSTRUCTIONS = (
     "daily_briefing once and no other tool. Reply with a short briefing, most urgent "
     "first, one plain line per item with its id and name, and the section totals. Skip "
     "empty sections. If every section is empty, say nothing needs attention today. "
+    "For questions about pending confirmation cards, active pending requests, or expired "
+    "pending requests, call list_pending_confirmations; report each batch_id, status, "
+    "created_at, action_types, and summaries, and state clearly that each batch_id is the "
+    "authoritative confirmation/cancellation ID for its card. "
     "You cannot send mail, make calls, make offers, sign contracts or take payments; "
     "say those need the owner's approval and are not built yet. If a field is not "
     "stored, say it is not stored. "
@@ -470,6 +474,14 @@ def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
     }
 
 
+def list_pending_confirmations(ctx, limit=25):
+    """Read-only inspection of pending confirmation batches (batch_id, status, action types)."""
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    return crm.inspect_pending_batches(limit=limit)
+
+
 def _top(sql, params=None):
     """Run a query that ends with COUNT(*) OVER() AS total; return {total, rows}."""
     rows = db.query(sql, params)
@@ -552,6 +564,7 @@ TOOL_FUNCS = {
     "show_contacts": show_contacts,
     "get_history": get_history,
     "list_tasks": list_tasks,
+    "list_pending_confirmations": list_pending_confirmations,
     "daily_briefing": daily_briefing,
 }
 
@@ -619,6 +632,11 @@ TOOLS = [
           dict(SELLER_REF, property_id=STR, task_id={"type": "integer"},
                include_done={"type": "boolean"}, overdue_only={"type": "boolean"},
                due_by=STR)),
+    _tool("list_pending_confirmations",
+          "Read-only list of pending confirmation batches (batch_id, status, created_at, "
+          "action_types, and summaries). Reports active and expired pending requests without "
+          "modifying any rows. Each batch_id is the authoritative ID for Confirm/Cancel.",
+          {"limit": {"type": "integer"}}),
     _tool("daily_briefing",
           "Everything needing the owner's attention today in one read-only call: overdue "
           "tasks, tasks due today, sellers who responded in the last 7 days with no open "
