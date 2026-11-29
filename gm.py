@@ -6,10 +6,8 @@ import datetime
 import requests
 
 import db
-import seed
 import crm
 from crm import STAGES
-from sample_data import PROPERTIES, SELLERS
 
 
 def _clean_env(val):
@@ -30,7 +28,6 @@ BASE_URL = _clean_env(
 DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
-SELLER_BY_ID = {s["id"]: s for s in SELLERS}
 MODULES_PATH = os.path.join(
     os.path.dirname(__file__), "docs", "QASALO_Operating_Modules.md"
 )
@@ -38,8 +35,9 @@ MODULES_PATH = os.path.join(
 INSTRUCTIONS = (
     "You are Qalo, the General Manager of QASALO, a land-acquisition company. Your "
     "role is records librarian and CRM assistant. The user is the owner and CEO, your "
-    "principal. Answer only from tool results and never invent records. The data is "
-    "fictional sample data for now; say so if asked. "
+    "principal. Answer only from tool results and never invent records. "
+    "If the database is not connected or unavailable, say so clearly rather than "
+    "inventing or substituting records. "
     "For questions concerning QASALO operating procedures, approved workflows, pipeline "
     "stages, or the Huntsville baseline, call lookup_operating_module; clearly "
     "distinguish operating-reference knowledge from live CRM evidence, never represent "
@@ -242,97 +240,83 @@ def lookup_operating_module(ctx, module_id=None, section=None, query=None):
 
 # ---------- Read tools (plain Python and SQL do the work) ----------
 
+def _db_ready():
+    if not db.enabled():
+        return False, "The database is not connected."
+    import app as _app_mod
+    if not getattr(_app_mod, "_schema_ready", False):
+        return False, "The database schema is not available."
+    return True, None
+
+
 def search_properties(ctx, county=None, state=None, status=None,
                       min_acres=None, max_acres=None):
-    if db.enabled():
-        where, params = [], []
-        if county:
-            where.append("LOWER(p.county) = %s")
-            params.append(county.lower().replace(" county", "").strip())
-        if state:
-            where.append("LOWER(p.state) = %s")
-            params.append(state.lower())
-        if status:
-            where.append("LOWER(p.status) = %s")
-            params.append(status.lower())
-        if min_acres is not None:
-            where.append("p.acres >= %s")
-            params.append(float(min_acres))
-        if max_acres is not None:
-            where.append("p.acres <= %s")
-            params.append(float(max_acres))
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
-        total = db.query("SELECT COUNT(*) AS n FROM properties p" + clause, params)[0]["n"]
-        rows = db.query(
-            "SELECT p.id, p.apn, p.county, p.state, p.acres, p.status, p.asking, "
-            "p.updated, p.owner_id, s.name AS owner_name "
-            "FROM properties p LEFT JOIN sellers s ON s.id = p.owner_id"
-            + clause + " ORDER BY p.id LIMIT 15",
-            params,
-        )
-        return {"total_matches": total, "rows": rows}
-
-    rows = PROPERTIES
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    where, params = [], []
     if county:
-        c = county.lower().replace(" county", "").strip()
-        rows = [p for p in rows if p["county"].lower() == c]
+        where.append("LOWER(p.county) = %s")
+        params.append(county.lower().replace(" county", "").strip())
     if state:
-        rows = [p for p in rows if p["state"].lower() == state.lower()]
+        where.append("LOWER(p.state) = %s")
+        params.append(state.lower())
     if status:
-        rows = [p for p in rows if p["status"].lower() == status.lower()]
+        where.append("LOWER(p.status) = %s")
+        params.append(status.lower())
     if min_acres is not None:
-        rows = [p for p in rows if p["acres"] >= float(min_acres)]
+        where.append("p.acres >= %s")
+        params.append(float(min_acres))
     if max_acres is not None:
-        rows = [p for p in rows if p["acres"] <= float(max_acres)]
-    out = [dict(p, owner_name=SELLER_BY_ID[p["owner"]]["name"]) for p in rows[:15]]
-    return {"total_matches": len(rows), "rows": out}
+        where.append("p.acres <= %s")
+        params.append(float(max_acres))
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    total = db.query("SELECT COUNT(*) AS n FROM properties p" + clause, params)[0]["n"]
+    rows = db.query(
+        "SELECT p.id, p.apn, p.county, p.state, p.acres, p.status, p.asking, "
+        "p.updated, p.owner_id, s.name AS owner_name "
+        "FROM properties p LEFT JOIN sellers s ON s.id = p.owner_id"
+        + clause + " ORDER BY p.id LIMIT 15",
+        params,
+    )
+    return {"total_matches": total, "rows": rows}
 
 
 def search_sellers(ctx, name=None, responded=None, responded_since=None,
                    added_since=None):
-    if db.enabled():
-        where, params = [], []
-        if name:
-            where.append("s.name ILIKE %s")
-            params.append("%" + name + "%")
-        if responded is not None:
-            where.append("s.responded = %s")
-            params.append(bool(responded))
-        if responded_since:
-            where.append("s.last_response >= %s::date")
-            params.append(responded_since)
-        if added_since:
-            where.append("s.added >= %s::date")
-            params.append(added_since)
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
-        total = db.query("SELECT COUNT(*) AS n FROM sellers s" + clause, params)[0]["n"]
-        rows = db.query(
-            "SELECT s.id, s.name, s.added, s.responded, s.last_response, s.note, "
-            "COALESCE(array_agg(p.id) FILTER (WHERE p.id IS NOT NULL), '{}') AS properties "
-            "FROM sellers s LEFT JOIN properties p ON p.owner_id = s.id"
-            + clause + " GROUP BY s.id ORDER BY s.id LIMIT 15",
-            params,
-        )
-        return {"total_matches": total, "rows": rows}
-
-    rows = SELLERS
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    where, params = [], []
     if name:
-        rows = [s for s in rows if name.lower() in s["name"].lower()]
+        where.append("s.name ILIKE %s")
+        params.append("%" + name + "%")
     if responded is not None:
-        rows = [s for s in rows if s["responded"] == bool(responded)]
+        where.append("s.responded = %s")
+        params.append(bool(responded))
     if responded_since:
-        rows = [s for s in rows if s["last_response"] and s["last_response"] >= responded_since]
-    out = []
-    for s in rows[:15]:
-        owned = [p["id"] for p in PROPERTIES if p["owner"] == s["id"]]
-        out.append(dict(s, properties=owned))
-    return {"total_matches": len(rows), "rows": out}
+        where.append("s.last_response >= %s::date")
+        params.append(responded_since)
+    if added_since:
+        where.append("s.added >= %s::date")
+        params.append(added_since)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    total = db.query("SELECT COUNT(*) AS n FROM sellers s" + clause, params)[0]["n"]
+    rows = db.query(
+        "SELECT s.id, s.name, s.added, s.responded, s.last_response, s.note, "
+        "COALESCE(array_agg(p.id) FILTER (WHERE p.id IS NOT NULL), '{}') AS properties "
+        "FROM sellers s LEFT JOIN properties p ON p.owner_id = s.id"
+        + clause + " GROUP BY s.id ORDER BY s.id LIMIT 15",
+        params,
+    )
+    return {"total_matches": total, "rows": rows}
 
 
 def list_counties(ctx, name=None, state=None, research_status=None):
     """Research-level view of counties, with how many parcels each holds."""
-    if not db.enabled():
-        return {"error": "Counties need the database, which is not connected."}
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     where, params = [], []
     if name:
         where.append("c.name ILIKE %s")
@@ -358,22 +342,21 @@ def list_counties(ctx, name=None, state=None, research_status=None):
 
 
 def pipeline_summary(ctx):
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     counts = {st: 0 for st in STAGES}
-    if db.enabled():
-        for r in db.query("SELECT status, COUNT(*) AS n FROM properties GROUP BY status"):
-            counts[r["status"]] = r["n"]
-        total = sum(counts.values())
-    else:
-        for p in PROPERTIES:
-            counts[p["status"]] += 1
-        total = len(PROPERTIES)
+    for r in db.query("SELECT status, COUNT(*) AS n FROM properties GROUP BY status"):
+        counts[r["status"]] = r["n"]
+    total = sum(counts.values())
     return {"total_properties": total, "by_stage": counts}
 
 
 def show_contacts(ctx, seller_ids=None, name=None, property_id=None):
     """Queues contact cards. The model never sees phone, email or address."""
-    if not db.enabled():
-        return {"error": "Contact details need the database, which is not connected."}
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     ids = list(seller_ids or [])
     if property_id:
         for r in db.query("SELECT owner_id FROM properties WHERE id = %s", (property_id.upper(),)):
@@ -406,8 +389,9 @@ def show_contacts(ctx, seller_ids=None, name=None, property_id=None):
 
 
 def get_history(ctx, seller_id=None, seller_name=None, property_id=None):
-    if not db.enabled():
-        return {"error": "The database is not connected."}
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     sid = None
     if seller_id or seller_name:
         s, err = crm.resolve_seller(seller_id, seller_name)
@@ -438,8 +422,9 @@ def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
                seller_name=None, property_id=None, task_id=None,
                include_done=False):
     """Tasks with ids, soonest due first. Open only unless include_done=True or task_id is given."""
-    if not db.enabled():
-        return {"error": "Tasks need the database, which is not connected."}
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     where, params = [], []
     if task_id is not None:
         try:
@@ -496,8 +481,9 @@ def _top(sql, params=None):
 
 def daily_briefing(ctx):
     """What needs the owner's attention today. Read-only; one call covers everything."""
-    if not db.enabled():
-        return {"error": "The briefing needs the database, which is not connected."}
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
     overdue = _top(
         "SELECT t.id, t.title, t.due, t.property_id, s.name AS seller_name, "
         "COUNT(*) OVER() AS total "
@@ -568,11 +554,18 @@ TOOL_FUNCS = {
     "list_tasks": list_tasks,
     "daily_briefing": daily_briefing,
 }
+
+
+def _prepare_crm(ctx, _k, **kw):
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    return crm.prepare(ctx, _k, **{k: v for k, v in kw.items() if k != "kind"})
+
+
 for _kind in crm.BUILDERS:
     TOOL_FUNCS[_kind] = (
-        lambda ctx, _k=_kind, **kw: crm.prepare(
-            ctx, _k, **{k: v for k, v in kw.items() if k != "kind"}
-        )
+        lambda ctx, _k=_kind, **kw: _prepare_crm(ctx, _k, **kw)
     )
 
 TOOLS = [
@@ -698,11 +691,6 @@ def answer(history):
     if _usage["count"] >= DAILY_LIMIT:
         return "The daily chat limit was reached. It resets tomorrow.", []
     _usage["count"] += 1
-
-    try:
-        seed.ensure_seeded()
-    except Exception as exc:
-        return "The database isn't reachable: %s" % str(exc)[:160], []
 
     ctx = {"cards": [], "pending": []}
     today = now.strftime("%A %Y-%m-%d")
