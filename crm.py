@@ -24,6 +24,7 @@ RESET_TABLES = (
     "campaign_recipients", "opportunities", "campaigns", "ownership_records",
     "activity", "tasks", "pending_actions", "properties", "sellers", "counties",
 )
+OPERATIONAL_DATA_TABLES = tuple(t for t in RESET_TABLES if t != "pending_actions")
 RESET_PHRASE = "DELETE ALL CRM DATA"  # checked on the server; the model never supplies it
 _RESET_COUNT_SQL = " UNION ALL ".join(
     "SELECT '%s' AS t, COUNT(*) AS n FROM %s" % (t, t) for t in RESET_TABLES)
@@ -380,19 +381,34 @@ def prepare_reset(ctx):
     """Dedicated tool for the owner-only CRM reset. It only prepares a confirmation card."""
     if not db.enabled():
         return {"error": "The database is not connected."}
-    if ctx["pending"]:
+    if any(not _is_reset(p["action"]) for p in ctx["pending"]):
         return {"error": "Finish or cancel the other pending change first. A reset is confirmed on its own."}
     try:
         counts = {r["t"]: int(r["n"]) for r in db.query(_RESET_COUNT_SQL)}
     except Exception:
         return {"error": "Could not read the current record counts, so no reset was prepared."}
-    total = sum(counts.values())
-    summary = "RESET: permanently delete ALL %d records from %d CRM tables" % (total, len(RESET_TABLES))
-    detail = ["%s: %d" % (t, counts.get(t, 0)) for t in RESET_TABLES]
-    detail.append("Kept: database schema, audit log, File Manager and its documents.")
-    ctx["pending"].append({"action": {"type": "reset_crm", "counts": counts},
-                           "summary": summary, "detail": detail})
-    return {"status": "awaiting_owner_confirmation", "will_do": summary}
+    data_total = sum(counts.get(t, 0) for t in OPERATIONAL_DATA_TABLES)
+    pending_rows = counts.get("pending_actions", 0)
+    table_lines = ["%s: %d" % (t, counts.get(t, 0)) for t in RESET_TABLES]
+    preserved = (
+        "Preserved: database schema, sequences, audit_log, File Manager tables "
+        "(folders, files, file_versions, file_operations), and stored documents."
+    )
+    summary = (
+        "RESET: permanently delete ALL %d operational records across 9 data tables "
+        "(plus %d existing pending_actions rows; preparing this card does not alter the operational count)."
+        % (data_total, pending_rows)
+    )
+    detail = table_lines + [preserved]
+    ctx["pending"] = [{"action": {"type": "reset_crm", "counts": counts},
+                       "summary": summary, "detail": detail}]
+    return {
+        "status": "awaiting_owner_confirmation",
+        "will_do": summary,
+        "counts_by_table": counts,
+        "operational_data_total": data_total,
+        "preserved": preserved,
+    }
 
 
 def store_pending(pending):
