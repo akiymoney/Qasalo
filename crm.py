@@ -425,6 +425,26 @@ def store_pending(pending):
     return card
 
 
+def cancel_pending_batch(batch_id):
+    """Cancel a single pending batch by exact ID using the existing status and 30-minute checks."""
+    token = str(batch_id or "").strip()
+    if not token:
+        return {"error": "Batch ID is required."}
+    rows = db.query(
+        "UPDATE pending_actions SET status = 'cancelled' "
+        "WHERE id = %s AND status = 'pending' AND created_at > now() - interval '30 minutes' "
+        "RETURNING id, status",
+        (token,),
+    )
+    if not rows:
+        return {
+            "batch_id": token,
+            "status": "unchanged",
+            "error": "That pending batch already ran, was cancelled, does not exist, or expired.",
+        }
+    return {"batch_id": rows[0]["id"], "status": rows[0]["status"]}
+
+
 def inspect_pending_batches(limit=25):
     """Read-only inspection of pending_actions without modifying or deleting rows."""
     lim = max(1, min(int(limit or 25), 50))
@@ -631,25 +651,26 @@ def confirm():
     decision = data.get("decision")
     if decision not in ("confirm", "cancel"):
         return jsonify({"message": "Invalid request."}), 400
-    status = "confirmed" if decision == "confirm" else "cancelled"
-    if decision == "confirm":
-        pre = db.query(
-            "SELECT actions FROM pending_actions WHERE id = %s AND status = 'pending' "
-            "AND created_at > now() - interval '30 minutes'", (token,))
-        if pre and any(_is_reset(i.get("action")) for i in pre[0]["actions"]):
-            if len(pre[0]["actions"]) != 1:
-                return jsonify({"message": "A reset must be confirmed on its own. Nothing was changed."}), 400
-            if str(data.get("typed") or "").strip() != RESET_PHRASE:
-                return jsonify({"message": "Type the confirmation phrase exactly to confirm the reset. "
-                                           "Nothing was changed."}), 400
+    if decision == "cancel":
+        res = cancel_pending_batch(token)
+        if res.get("error"):
+            return jsonify({"message": "That request already ran, was cancelled, or expired."}), 409
+        return jsonify({"message": "Cancelled. Nothing was changed."})
+    pre = db.query(
+        "SELECT actions FROM pending_actions WHERE id = %s AND status = 'pending' "
+        "AND created_at > now() - interval '30 minutes'", (token,))
+    if pre and any(_is_reset(i.get("action")) for i in pre[0]["actions"]):
+        if len(pre[0]["actions"]) != 1:
+            return jsonify({"message": "A reset must be confirmed on its own. Nothing was changed."}), 400
+        if str(data.get("typed") or "").strip() != RESET_PHRASE:
+            return jsonify({"message": "Type the confirmation phrase exactly to confirm the reset. "
+                                       "Nothing was changed."}), 400
     rows = db.query(
-        "UPDATE pending_actions SET status = %s WHERE id = %s AND status = 'pending' "
+        "UPDATE pending_actions SET status = 'confirmed' WHERE id = %s AND status = 'pending' "
         "AND created_at > now() - interval '30 minutes' RETURNING actions",
-        (status, token))
+        (token,))
     if not rows:
         return jsonify({"message": "That request already ran, was cancelled, or expired."}), 409
-    if decision == "cancel":
-        return jsonify({"message": "Cancelled. Nothing was changed."})
     try:
         with db.tx() as cur:
             for item in rows[0]["actions"]:
