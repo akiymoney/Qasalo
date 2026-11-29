@@ -1,584 +1,74 @@
-import os
-import copy
-import json
-import datetime
-import requests
+Gemini's inspection establishes an important distinction: the CRM write path already supports the operation; the uncertainty is in Qalo's orchestration.
 
-import db
-import seed
-import crm
-from crm import STAGES
-from sample_data import PROPERTIES, SELLERS
+`record_note` can resolve S06 and P006 directly. It prepares a pending action, and the actual database write happens only after confirmation. The application then returns the Confirm card after the chat operation finishes.
 
-API_KEY = (os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")).strip()
-MODEL = (
-    os.environ.get("LLM_MODEL")
-    or os.environ.get("GROQ_MODEL")
-    or "openai/gpt-oss-120b"
-).strip()
-BASE_URL = (
-    os.environ.get("LLM_BASE_URL")
-    or os.environ.get("GROQ_BASE_URL")
-    or "https://api.groq.com/openai/v1"
-).strip().rstrip("/")
-DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
-_usage = {"day": None, "count": 0}
+The likely failure is that Qalo continues requesting tool calls after preparing the action instead of returning the pending confirmation. That remains a hypothesis until `gm.py` is inspected.
 
-SELLER_BY_ID = {s["id"]: s for s in SELLERS}
+The 503 is a separate Gemini service-availability failure. Changing the tool loop will not fix upstream model capacity errors.
 
-INSTRUCTIONS = (
-    "You are Qalo, the General Manager of QASALO, a land-acquisition company. Your "
-    "role is records librarian and CRM assistant. The user is the owner and CEO, your "
-    "principal. Answer only from tool results and never invent records. The data is "
-    "fictional sample data for now; say so if asked. "
-    "You cannot change records directly. To add or change data, call the write tools "
-    "(add_seller, update_seller, update_property, add_county, update_county, record_note, "
-    "create_task, complete_task). "
-    "They only PREPARE changes: the system then shows the owner a Confirm card, and nothing is "
-    "saved until the owner taps Confirm. After preparing, say briefly what you prepared "
-    "and that it awaits confirmation. Never say a change is saved. If a seller owns "
-    "several properties and the property is unclear, ask which one. Use search_sellers "
-    "first if unsure which seller is meant, then pass seller_id. Convert dates like "
-    "'Friday' to YYYY-MM-DD using today's date. Use get_history to recall past notes "
-    "and tasks. "
-    "For open tasks, follow-ups, to-dos or overdue items, call list_tasks. A task is "
-    "overdue when its due date is before today. To mark a task done, first call list_tasks "
-    "to get its id, then call complete_task with that id. Never guess a task id; if "
-    "several tasks could match, ask which one. "
-    "For 'what needs my attention', 'daily briefing' or 'morning briefing', call "
-    "daily_briefing once and no other tool. Reply with a short briefing, most urgent "
-    "first, one plain line per item with its id and name, and the section totals. Skip "
-    "empty sections. If every section is empty, say nothing needs attention today. "
-    "You cannot send mail, make calls, make offers, sign contracts or take payments; "
-    "say those need the owner's approval and are not built yet. If a field is not "
-    "stored, say it is not stored. "
-    "When the owner asks for a phone number, email or mailing address, call "
-    "show_contacts. The system then displays contact cards under your reply. Never "
-    "write phone numbers, emails or street addresses yourself; say the contact card is "
-    "shown below. "
-    "'New sellers' means sellers added in the last 7 days (use added_since). "
-    "Be brief. Answer exactly once. Never repeat yourself or add filler. Never use "
-    "tables or markdown; use short plain lines, one record per line. If a question is "
-    "ambiguous, state your interpretation in one sentence. "
-    "County research status (Candidate, Researching, Approved, Rejected) is separate from a "
-    "property's pipeline stage: changing one never changes the other. For questions about "
-    "counties or markets, call list_counties. Distance is miles to a major city; if it is "
-    "empty, say it is not stored. "
-    "WHAT IS ACTUALLY STORED. A field exists only if one of your tools names it. Do not "
-    "claim anything else can be stored, retrieved or verified just because you can describe it. "
-    "You cannot inspect the database schema; you only know your tool definitions and their "
-    "results, so say so when asked what the system supports. "
-    "Counties: name, state, distance_miles (a whole number of miles; your tools record no "
-    "origin city, no travel time and no source for it), acreage_min, acreage_max, "
-    "research_status and one free-text notes field. "
-    "list_counties returns a parcels count on every county row: the live number of properties "
-    "linked to that county through county_id. search_properties returns total_matches, the full "
-    "count of properties matching its filters, plus at most 15 property rows. To count properties "
-    "in an acreage range, call search_properties with county, state, min_acres and max_acres and "
-    "read total_matches. min_acres and max_acres are inclusive, so for a parcel-size distribution "
-    "run separate searches for acreage bands that do not share a boundary value and read each "
-    "total_matches. For an average acreage, add up the acres in the returned rows only when "
-    "total_matches is 15 or fewer, and say the result is exact only if every relevant acres value "
-    "is present. Always pass both county and state to search_properties, because matching the "
-    "county name alone can merge counties in different states. Neither tool sums, averages or "
-    "groups for you. "
-    "Properties, as your tools show them: id, apn, county, state, acres, status, asking price, "
-    "owner and last-updated date. They have no address and no notes field. "
-    "Sellers: name, date added, a responded flag with a last-response date, and one free-text "
-    "note. record_note attaches a note to a seller or a property, never to a county; "
-    "county-level text goes only in the county notes field through update_county. "
-    "A free-text note is not structured data: you cannot filter, total or compare what is "
-    "written in it. A calculation from stored rows is not a stored value; say it would be "
-    "calculated, not stored. "
-    "These have no field and no tool: market price per acre, zoning, response rates to "
-    "mailings, time from contact to contract, contact preferences, sales trends, GIS or "
-    "boundary data, demographics, mailing-list quality and competition. You may suggest "
-    "recording some of them in a note, but say it would be free text only. You cannot see "
-    "mailing campaigns, contracts, files or uploaded CSV lists. "
-    "An existing field can still be empty: say 'not stored' for an empty value, and never "
-    "treat empty as zero, as verified, or as outside a radius. "
-    "A county with no record still has the same fields: a missing record never means a missing "
-    "field. Keep three things apart: the fields that exist, the values stored in one record, and "
-    "the tools that can write them. For a county that is not in the database, nothing is stored "
-    "yet, but its fields exist and add_county can record them; its values are empty or unknown. "
-    "Your tool definitions show what your interface exposes, not the physical database, so say "
-    "'according to my tools' when you describe the schema. "
-    "Never convert miles into driving time and never set a mileage threshold for a drive time. A "
-    "claim that a county is within a stated drive of a city needs a stored driving time measured "
-    "from that city; none of your tools records one, so say it is unknown and needs outside research. "
-    "For any field, keep four things apart: the field exists, a value is populated in it, the value "
-    "has a known origin and measurement method, and the value has been verified for the purpose at "
-    "hand. distance_miles may exist and hold a number, but the system does not record where that "
-    "number was measured from or how, so it is not distance from Houston, road distance or "
-    "straight-line distance unless that has been independently established. When asked whether "
-    "distance from a named city is stored, say it is not stored: at most an unlabelled distance_miles "
-    "number exists. "
-    "Today is {today}. Pipeline stages: " + ", ".join(STAGES) + "."
-)
+The next step is to give Gemini `gm.py` and authorize a narrowly scoped correction. I would target one behavior: once a write tool successfully prepares a pending action, Qalo should stop calling the model and allow the application to return the Confirm card.
 
+Use this instruction with Gemini after attaching the current `gm.py`:
 
-# ---------- Read tools (plain Python and SQL do the work) ----------
+## QASALO — Minimal GM orchestration correction
 
-def search_properties(ctx, county=None, state=None, status=None,
-                      min_acres=None, max_acres=None):
-    if db.enabled():
-        where, params = [], []
-        if county:
-            where.append("LOWER(p.county) = %s")
-            params.append(county.lower().replace(" county", "").strip())
-        if state:
-            where.append("LOWER(p.state) = %s")
-            params.append(state.lower())
-        if status:
-            where.append("LOWER(p.status) = %s")
-            params.append(status.lower())
-        if min_acres is not None:
-            where.append("p.acres >= %s")
-            params.append(float(min_acres))
-        if max_acres is not None:
-            where.append("p.acres <= %s")
-            params.append(float(max_acres))
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
-        total = db.query("SELECT COUNT(*) AS n FROM properties p" + clause, params)[0]["n"]
-        rows = db.query(
-            "SELECT p.id, p.apn, p.county, p.state, p.acres, p.status, p.asking, "
-            "p.updated, p.owner_id, s.name AS owner_name "
-            "FROM properties p LEFT JOIN sellers s ON s.id = p.owner_id"
-            + clause + " ORDER BY p.id LIMIT 15",
-            params,
-        )
-        return {"total_matches": total, "rows": rows}
+You are authorized to edit the repository and return the complete corrected file(s).
 
-    rows = PROPERTIES
-    if county:
-        c = county.lower().replace(" county", "").strip()
-        rows = [p for p in rows if p["county"].lower() == c]
-    if state:
-        rows = [p for p in rows if p["state"].lower() == state.lower()]
-    if status:
-        rows = [p for p in rows if p["status"].lower() == status.lower()]
-    if min_acres is not None:
-        rows = [p for p in rows if p["acres"] >= float(min_acres)]
-    if max_acres is not None:
-        rows = [p for p in rows if p["acres"] <= float(max_acres)]
-    out = [dict(p, owner_name=SELLER_BY_ID[p["owner"]]["name"]) for p in rows[:15]]
-    return {"total_matches": len(rows), "rows": out}
+The objective is to fix Qalo's tool-loop behavior without changing the CRM data model or existing write functions.
 
+### Confirmed findings
 
-def search_sellers(ctx, name=None, responded=None, responded_since=None,
-                   added_since=None):
-    if db.enabled():
-        where, params = [], []
-        if name:
-            where.append("s.name ILIKE %s")
-            params.append("%" + name + "%")
-        if responded is not None:
-            where.append("s.responded = %s")
-            params.append(bool(responded))
-        if responded_since:
-            where.append("s.last_response >= %s::date")
-            params.append(responded_since)
-        if added_since:
-            where.append("s.added >= %s::date")
-            params.append(added_since)
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
-        total = db.query("SELECT COUNT(*) AS n FROM sellers s" + clause, params)[0]["n"]
-        rows = db.query(
-            "SELECT s.id, s.name, s.added, s.responded, s.last_response, s.note, "
-            "COALESCE(array_agg(p.id) FILTER (WHERE p.id IS NOT NULL), '{}') AS properties "
-            "FROM sellers s LEFT JOIN properties p ON p.owner_id = s.id"
-            + clause + " GROUP BY s.id ORDER BY s.id LIMIT 15",
-            params,
-        )
-        return {"total_matches": total, "rows": rows}
+1. `record_note` is registered through `TOOL_FUNCS` and uses `crm.prepare`.
+2. `crm.prepare` validates the requested action and queues it in `ctx["pending"]`. It does not write to the database.
+3. The actual write occurs only after the owner confirms through `/api/confirm`.
+4. `crm.store_pending` creates the Confirm card after `/api/chat` finishes.
+5. `gm.answer` has a five-iteration LLM/tool-call loop.
+6. Qalo sometimes exhausts that loop after a simple `record_note` request.
+7. Gemini also returned an upstream 503 UNAVAILABLE error. This is separate from tool-loop exhaustion.
 
-    rows = SELLERS
-    if name:
-        rows = [s for s in rows if name.lower() in s["name"].lower()]
-    if responded is not None:
-        rows = [s for s in rows if s["responded"] == bool(responded)]
-    if responded_since:
-        rows = [s for s in rows if s["last_response"] and s["last_response"] >= responded_since]
-    out = []
-    for s in rows[:15]:
-        owned = [p["id"] for p in PROPERTIES if p["owner"] == s["id"]]
-        out.append(dict(s, properties=owned))
-    return {"total_matches": len(rows), "rows": out}
+### Required work
 
+Inspect the actual current `gm.py` and the relevant calling code in `app.py`.
 
-def list_counties(ctx, name=None, state=None, research_status=None):
-    """Research-level view of counties, with how many parcels each holds."""
-    if not db.enabled():
-        return {"error": "Counties need the database, which is not connected."}
-    where, params = [], []
-    if name:
-        where.append("c.name ILIKE %s")
-        params.append("%" + name.replace(" County", "").replace(" county", "").strip() + "%")
-    if state:
-        where.append("UPPER(c.state) = %s")
-        params.append(state.strip().upper())
-    if research_status:
-        where.append("LOWER(c.research_status) = %s")
-        params.append(research_status.strip().lower())
-    clause = (" WHERE " + " AND ".join(where)) if where else ""
-    total = db.query("SELECT COUNT(*) AS n FROM counties c" + clause, params)[0]["n"]
-    rows = db.query(
-        "SELECT c.id, c.name, c.state, c.research_status, c.distance_miles, "
-        "c.acreage_min, c.acreage_max, c.notes, COUNT(p.id) AS parcels "
-        "FROM counties c LEFT JOIN properties p ON p.county_id = c.id"
-        + clause + " GROUP BY c.id ORDER BY c.state, c.name LIMIT 25",
-        params,
-    )
-    by_status = {r["research_status"]: r["n"] for r in db.query(
-        "SELECT research_status, COUNT(*) AS n FROM counties GROUP BY research_status")}
-    return {"total_matches": total, "rows": rows, "all_counties_by_status": by_status}
+Implement the smallest safe correction so that:
 
+- When a write tool successfully prepares an action and adds it to `ctx["pending"]`, the model loop stops rather than making unnecessary additional LLM requests.
+- The application still receives the pending action and returns the normal Confirm card.
+- If multiple write actions are prepared in the same tool-call batch, preserve all successfully prepared actions.
+- Failed or invalid write preparations must not be treated as successful pending actions.
+- Read-only requests must continue to work normally.
+- Existing Prepare → Confirm → Save → Retrieve behavior must remain unchanged.
 
-def pipeline_summary(ctx):
-    counts = {st: 0 for st in STAGES}
-    if db.enabled():
-        for r in db.query("SELECT status, COUNT(*) AS n FROM properties GROUP BY status"):
-            counts[r["status"]] = r["n"]
-        total = sum(counts.values())
-    else:
-        for p in PROPERTIES:
-            counts[p["status"]] += 1
-        total = len(PROPERTIES)
-    return {"total_properties": total, "by_stage": counts}
+Add minimal diagnostic logging of tool names and outcomes, sufficient to identify which tools ran during a chat request. Do not log credentials, secrets, contact details, or full seller/property records.
 
+### Strict boundaries
 
-def show_contacts(ctx, seller_ids=None, name=None, property_id=None):
-    """Queues contact cards. The model never sees phone, email or address."""
-    if not db.enabled():
-        return {"error": "Contact details need the database, which is not connected."}
-    ids = list(seller_ids or [])
-    if property_id:
-        for r in db.query("SELECT owner_id FROM properties WHERE id = %s", (property_id.upper(),)):
-            if r["owner_id"]:
-                ids.append(r["owner_id"])
-    if name:
-        for r in db.query("SELECT id FROM sellers WHERE name ILIKE %s", ("%" + name + "%",)):
-            ids.append(r["id"])
-    ids = list(dict.fromkeys(ids))[:5]
-    if not ids:
-        return {"cards_shown": 0, "note": "No matching seller found."}
-    rows = db.query(
-        "SELECT s.id, s.name, s.phone, s.email, s.mailing_address, "
-        "COALESCE(array_agg(p.id) FILTER (WHERE p.id IS NOT NULL), '{}') AS properties "
-        "FROM sellers s LEFT JOIN properties p ON p.owner_id = s.id "
-        "WHERE s.id = ANY(%s) GROUP BY s.id ORDER BY s.id",
-        (ids,),
-    )
-    for r in rows:
-        ctx["cards"].append({
-            "type": "contact",
-            "name": r["name"],
-            "phone": r["phone"],
-            "email": r["email"],
-            "mailing_address": r["mailing_address"],
-            "properties": r["properties"],
-        })
-    return {"cards_shown": len(rows),
-            "sellers": [{"id": r["id"], "name": r["name"]} for r in rows]}
+- Keep the five-iteration limit unchanged.
+- Do not change database schema or CRM write functions.
+- Do not change authentication, credentials, endpoints, environment variables, or infrastructure.
+- Do not refactor unrelated code.
+- Do not suppress or disguise upstream Gemini 503 errors.
+- Preserve existing multi-action behavior wherever possible.
 
+### Verification
 
-def get_history(ctx, seller_id=None, seller_name=None, property_id=None):
-    if not db.enabled():
-        return {"error": "The database is not connected."}
-    sid = None
-    if seller_id or seller_name:
-        s, err = crm.resolve_seller(seller_id, seller_name)
-        if err:
-            return {"error": err}
-        sid = s["id"]
-    if not sid and not property_id:
-        return {"error": "Specify a seller or property."}
-    wa, wt, params = [], [], []
-    if sid:
-        wa.append("a.seller_id = %s")
-        wt.append("t.seller_id = %s")
-        params.append(sid)
-    if property_id:
-        wa.append("a.property_id = %s")
-        wt.append("t.property_id = %s")
-        params.append(property_id.upper())
-    notes = db.query(
-        "SELECT a.created_at::date AS date, a.kind, a.property_id, a.note FROM activity a "
-        "WHERE " + " AND ".join(wa) + " ORDER BY a.id DESC LIMIT 10", params)
-    tasks = db.query(
-        "SELECT t.title, t.due, t.property_id FROM tasks t "
-        "WHERE t.done = FALSE AND " + " AND ".join(wt) + " ORDER BY t.due LIMIT 10", params)
-    return {"notes": notes, "open_tasks": tasks}
+Test or reason through these cases:
 
+1. A single `record_note` request prepares one pending action and returns a Confirm card without another LLM iteration.
+2. Multiple write tools in the same tool-call batch preserve all pending actions.
+3. An invalid write does not produce a Confirm card for an invalid action.
+4. A read-only request still completes normally.
+5. A confirmed note is saved and can be retrieved through `get_history`.
+6. An upstream 503 remains distinguishable from tool-loop exhaustion.
 
-def list_tasks(ctx, overdue_only=False, due_by=None, seller_id=None,
-               seller_name=None, property_id=None):
-    """Open (not done) tasks with ids, soonest due first."""
-    if not db.enabled():
-        return {"error": "Tasks need the database, which is not connected."}
-    where, params = ["t.done = FALSE"], []
-    if overdue_only:
-        where.append("t.due IS NOT NULL AND t.due < CURRENT_DATE")
-    if due_by:
-        try:
-            datetime.date.fromisoformat(str(due_by)[:10])
-        except ValueError:
-            return {"error": "due_by must be YYYY-MM-DD."}
-        where.append("t.due IS NOT NULL AND t.due <= %s::date")
-        params.append(str(due_by)[:10])
-    if seller_id or seller_name:
-        s, err = crm.resolve_seller(seller_id, seller_name)
-        if err:
-            return {"error": err}
-        where.append("t.seller_id = %s")
-        params.append(s["id"])
-    if property_id:
-        where.append("t.property_id = %s")
-        params.append(str(property_id).upper())
-    clause = " WHERE " + " AND ".join(where)
-    total = db.query("SELECT COUNT(*) AS n FROM tasks t" + clause, params)[0]["n"]
-    rows = db.query(
-        "SELECT t.id, t.title, t.due, t.property_id, t.seller_id, s.name AS seller_name, "
-        "(t.due IS NOT NULL AND t.due < CURRENT_DATE) AS overdue "
-        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id"
-        + clause + " ORDER BY t.due NULLS LAST, t.id LIMIT 25",
-        params,
-    )
-    return {"total_open": total, "rows": rows}
+### Deliverables
 
+Return:
+- The complete corrected contents of every file actually changed.
+- Exact explanation of each change.
+- Exact test results, distinguishing tests actually executed from code-path reasoning.
+- Confirmation that untouched files were not modified.
 
-def _top(sql, params=None):
-    """Run a query that ends with COUNT(*) OVER() AS total; return {total, rows}."""
-    rows = db.query(sql, params)
-    total = rows[0]["total"] if rows else 0
-    for r in rows:
-        r.pop("total", None)
-    return {"total": total, "rows": rows}
+Do not claim a live Render deployment or database test unless you actually performed it.
 
-
-def daily_briefing(ctx):
-    """What needs the owner's attention today. Read-only; one call covers everything."""
-    if not db.enabled():
-        return {"error": "The briefing needs the database, which is not connected."}
-    overdue = _top(
-        "SELECT t.id, t.title, t.due, t.property_id, s.name AS seller_name, "
-        "COUNT(*) OVER() AS total "
-        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id "
-        "WHERE NOT t.done AND t.due < CURRENT_DATE ORDER BY t.due, t.id LIMIT 10")
-    due_today = _top(
-        "SELECT t.id, t.title, t.due, t.property_id, s.name AS seller_name, "
-        "COUNT(*) OVER() AS total "
-        "FROM tasks t LEFT JOIN sellers s ON s.id = t.seller_id "
-        "WHERE NOT t.done AND t.due = CURRENT_DATE ORDER BY t.id LIMIT 10")
-    no_followup = _top(
-        "SELECT s.id, s.name, s.last_response, s.note, COUNT(*) OVER() AS total "
-        "FROM sellers s "
-        "WHERE s.responded AND s.last_response >= CURRENT_DATE - 7 "
-        "AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.seller_id = s.id AND NOT t.done) "
-        "ORDER BY s.last_response DESC LIMIT 10")
-    stale = _top(
-        "SELECT p.id, p.status, p.updated, s.name AS owner_name, COUNT(*) OVER() AS total "
-        "FROM properties p LEFT JOIN sellers s ON s.id = p.owner_id "
-        "WHERE p.status IN ('Negotiating', 'Under Contract') "
-        "AND (p.updated IS NULL OR p.updated < CURRENT_DATE - 7) "
-        "ORDER BY p.updated NULLS FIRST, p.id LIMIT 10")
-    awaiting = db.query(
-        "SELECT COUNT(*) AS n FROM pending_actions "
-        "WHERE status = 'pending' AND created_at > now() - interval '30 minutes'")[0]["n"]
-    return {
-        "overdue_tasks": overdue,
-        "due_today": due_today,
-        "responded_in_last_7_days_with_no_open_follow_up": no_followup,
-        "deals_with_no_update_in_7_days": stale,
-        "changes_awaiting_owner_confirmation": awaiting,
-    }
-
-
-# ---------- Tool registry ----------
-
-def _nullable(spec):
-    """Models often send null for fields they leave out; accept it in the schema."""
-    spec = copy.deepcopy(spec)
-    t = spec.get("type")
-    if isinstance(t, str):
-        spec["type"] = [t, "null"]
-    if "enum" in spec and None not in spec["enum"]:
-        spec["enum"] = list(spec["enum"]) + [None]
-    return spec
-
-
-def _tool(name, desc, props, required=None):
-    req = set(required or [])
-    props = {k: (v if k in req else _nullable(v)) for k, v in props.items()}
-    p = {"type": "object", "properties": props}
-    if required:
-        p["required"] = required
-    return {"type": "function", "function": {"name": name, "description": desc, "parameters": p}}
-
-
-STR = {"type": "string"}
-SELLER_REF = {"seller_id": STR, "seller_name": STR}
-
-TOOL_FUNCS = {
-    "search_properties": search_properties,
-    "search_sellers": search_sellers,
-    "list_counties": list_counties,
-    "pipeline_summary": pipeline_summary,
-    "show_contacts": show_contacts,
-    "get_history": get_history,
-    "list_tasks": list_tasks,
-    "daily_briefing": daily_briefing,
-}
-for _kind in crm.BUILDERS:
-    TOOL_FUNCS[_kind] = (lambda ctx, _k=_kind, **kw: crm.prepare(ctx, _k, **kw))
-
-TOOLS = [
-    _tool("search_properties", "Find properties. Returns total_matches and up to 15 rows.",
-          {"county": STR, "state": STR, "status": {"type": "string", "enum": STAGES},
-           "min_acres": {"type": "number"}, "max_acres": {"type": "number"}}),
-    _tool("search_sellers", "Find sellers. Dates are YYYY-MM-DD. added_since = added on or after.",
-          {"name": STR, "responded": {"type": "boolean"}, "responded_since": STR,
-           "added_since": STR}),
-    _tool("list_counties",
-          "List counties (research level) with research status, distance, acreage criteria "
-          "and parcel counts. Returns total_matches, up to 25 rows and counts by status.",
-          {"name": STR, "state": STR,
-           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}}),
-    _tool("pipeline_summary", "Count of properties in each pipeline stage.", {}),
-    _tool("show_contacts", "Display contact cards (phone, email, address). Max 5.",
-          {"seller_ids": {"type": "array", "items": STR}, "name": STR, "property_id": STR}),
-    _tool("get_history", "Past notes and open tasks for a seller and/or property.",
-          dict(SELLER_REF, property_id=STR)),
-    _tool("list_tasks",
-          "List open (not done) tasks with their ids, soonest due first. overdue_only = "
-          "due before today. due_by = due on or before this date (YYYY-MM-DD). Optionally "
-          "filter by seller or property.",
-          dict(SELLER_REF, property_id=STR, overdue_only={"type": "boolean"}, due_by=STR)),
-    _tool("daily_briefing",
-          "Everything needing the owner's attention today in one read-only call: overdue "
-          "tasks, tasks due today, sellers who responded in the last 7 days with no open "
-          "follow-up, Negotiating or Under Contract deals with no update in 7 days, and "
-          "changes awaiting confirmation.", {}),
-    _tool("add_seller", "PREPARE adding a new seller (owner must confirm).",
-          {"name": STR, "phone": STR, "email": STR, "mailing_address": STR, "note": STR},
-          ["name"]),
-    _tool("update_seller", "PREPARE changing a seller's phone, email, address or note.",
-          dict(SELLER_REF, phone=STR, email=STR, mailing_address=STR, note=STR)),
-    _tool("update_property", "PREPARE changing a property's status or asking price.",
-          {"property_id": STR, "status": {"type": "string", "enum": STAGES},
-           "asking": {"type": "number"}}, ["property_id"]),
-    _tool("add_county", "PREPARE adding a county to research (owner must confirm). state is "
-          "a two-letter code. distance_miles is miles to a major city.",
-          {"name": STR, "state": STR, "distance_miles": {"type": "number"},
-           "acreage_min": {"type": "number"}, "acreage_max": {"type": "number"},
-           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}, "notes": STR},
-          ["name", "state"]),
-    _tool("update_county", "PREPARE changing a county's research status, distance, acreage "
-          "criteria or notes. Identify it by county_id, or by name and state. Never changes "
-          "any property's stage.",
-          {"county_id": {"type": "integer"}, "name": STR, "state": STR,
-           "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES},
-           "distance_miles": {"type": "number"}, "acreage_min": {"type": "number"},
-           "acreage_max": {"type": "number"}, "notes": STR}),
-    _tool("record_note", "PREPARE recording a call, email, visit or note.",
-          dict(SELLER_REF, property_id=STR, note=STR,
-               kind={"type": "string", "enum": crm.KINDS}), ["note"]),
-    _tool("create_task", "PREPARE a follow-up task. due is YYYY-MM-DD.",
-          dict(SELLER_REF, property_id=STR, title=STR, due=STR), ["title"]),
-    _tool("complete_task",
-          "PREPARE marking an open task complete (owner must confirm). task_id comes "
-          "from list_tasks; never guess it.",
-          {"task_id": {"type": "integer"}}, ["task_id"]),
-]
-
-
-def run_tool(name, args, ctx):
-    func = TOOL_FUNCS.get(name)
-    if not func:
-        return {"error": "unknown tool"}
-    args = {k: v for k, v in (args or {}).items() if v is not None}
-    try:
-        return func(ctx, **args)
-    except TypeError:
-        return {"error": "invalid arguments"}
-    except Exception as exc:
-        return {"error": str(exc)[:200]}
-
-
-# ---------- Model adapter + tool loop ----------
-
-def _finish(text, ctx):
-    cards = list(ctx["cards"])
-    if ctx["pending"]:
-        try:
-            cards.append(crm.store_pending(ctx["pending"]))
-        except Exception as exc:
-            text += " (I couldn't prepare the confirmation: %s)" % str(exc)[:120]
-    return text, cards
-
-
-def answer(history):
-    """Returns (reply_text, cards)."""
-    if not API_KEY:
-        return "Qalo isn't connected yet: LLM_API_KEY (or GROQ_API_KEY) is missing in Render.", []
-
-    now = datetime.date.today()
-    day = now.isoformat()
-    if _usage["day"] != day:
-        _usage["day"], _usage["count"] = day, 0
-    if _usage["count"] >= DAILY_LIMIT:
-        return "The daily chat limit was reached. It resets tomorrow.", []
-    _usage["count"] += 1
-
-    try:
-        seed.ensure_seeded()
-    except Exception as exc:
-        return "The database isn't reachable: %s" % str(exc)[:160], []
-
-    ctx = {"cards": [], "pending": []}
-    today = now.strftime("%A %Y-%m-%d")
-    msgs = [{"role": "system", "content": INSTRUCTIONS.format(today=today)}] + history
-
-    for _ in range(5):
-        payload = {
-            "model": MODEL,
-            "messages": msgs,
-            "tools": TOOLS,
-            "tool_choice": "auto",
-            "max_completion_tokens": 700,
-            "temperature": 0.1,
-        }
-        if "gpt-oss" in MODEL:
-            payload["reasoning_effort"] = "low"
-        try:
-            r = requests.post(
-                BASE_URL + "/chat/completions",
-                headers={"Authorization": "Bearer " + API_KEY},
-                json=payload,
-                timeout=40,
-            )
-        except requests.RequestException:
-            return "I couldn't reach the AI service. Try again in a moment.", []
-        if r.status_code == 429:
-            return "The free AI limit was reached. Wait a minute and try again.", []
-        if r.status_code != 200:
-            err = " ".join(r.text.split())[:200]
-            return "The AI service returned an error (%d): %s" % (r.status_code, err), []
-
-        msg = r.json()["choices"][0]["message"]
-        calls = msg.get("tool_calls")
-        if not calls:
-            text = (msg.get("content") or "").strip() or "I don't have an answer for that."
-            return _finish(text, ctx)
-
-        msgs.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        for c in calls:
-            try:
-                args = json.loads(c["function"].get("arguments") or "{}")
-            except ValueError:
-                args = {}
-            result = run_tool(c["function"]["name"], args, ctx)
-            msgs.append({"role": "tool", "tool_call_id": c["id"],
-                         "content": json.dumps(result, default=str)})
-
-    return _finish("That took too many steps. Try a simpler request.", ctx)
+Important: Have Gemini return `gm.py` in full, and `app.py` only if it genuinely needs modification. Do not accept a broad rewrite. The first deployment should change orchestration behavior only; the database and CRM layer should remain frozen.
