@@ -10,9 +10,17 @@ import crm
 from crm import STAGES
 from sample_data import PROPERTIES, SELLERS
 
-API_KEY = os.environ.get("GROQ_API_KEY", "")
-MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
-BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY", "")
+MODEL = (
+    os.environ.get("LLM_MODEL")
+    or os.environ.get("GROQ_MODEL")
+    or "openai/gpt-oss-120b"
+)
+BASE_URL = (
+    os.environ.get("LLM_BASE_URL")
+    or os.environ.get("GROQ_BASE_URL")
+    or "https://api.groq.com/openai/v1"
+)
 DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
@@ -512,7 +520,7 @@ def _finish(text, ctx):
 def answer(history):
     """Returns (reply_text, cards)."""
     if not API_KEY:
-        return "Qalo isn't connected yet: GROQ_API_KEY is missing in Render.", []
+        return "Qalo isn't connected yet: LLM_API_KEY (or GROQ_API_KEY) is missing in Render.", []
 
     now = datetime.date.today()
     day = now.isoformat()
