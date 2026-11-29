@@ -16,6 +16,17 @@ STAGES = ["Researched", "Contacted", "Negotiating", "Under Contract", "Listed", 
 KINDS = ["call", "email", "visit", "note"]
 SELLER_FIELDS = {"phone", "email", "mailing_address", "note"}
 PROPERTY_FIELDS = {"status", "asking"}
+
+# ---- Owner-only reset of the temporary CRM records (destructive) ----
+# Fixed list, children before parents, so every foreign key is satisfied. Never built from
+# input. audit_log, the schema, sequences and every File Manager table are NOT in this list.
+RESET_TABLES = (
+    "campaign_recipients", "opportunities", "campaigns", "ownership_records",
+    "activity", "tasks", "pending_actions", "properties", "sellers", "counties",
+)
+RESET_PHRASE = "DELETE ALL CRM DATA"  # checked on the server; the model never supplies it
+_RESET_COUNT_SQL = " UNION ALL ".join(
+    "SELECT '%s' AS t, COUNT(*) AS n FROM %s" % (t, t) for t in RESET_TABLES)
 COUNTY_STATUSES = ["Candidate", "Researching", "Approved", "Rejected"]
 COUNTY_FIELDS = {"research_status", "distance_miles", "acreage_min", "acreage_max", "notes"}
 
@@ -349,6 +360,8 @@ def prepare(ctx, kind, **kw):
     """Called by Qalo's tools. Validates and queues; never writes."""
     if not db.enabled():
         return {"error": "The database is not connected."}
+    if any(p["action"].get("type") == "reset_crm" for p in ctx["pending"]):
+        return {"error": "A CRM reset is waiting for the owner. Confirm or cancel it first."}
     try:
         action, summary = BUILDERS[kind](**kw)
     except ValueError as exc:
@@ -359,11 +372,41 @@ def prepare(ctx, kind, **kw):
     return {"status": "awaiting_owner_confirmation", "will_do": summary}
 
 
+def _is_reset(action):
+    return isinstance(action, dict) and action.get("type") == "reset_crm"
+
+
+def prepare_reset(ctx):
+    """Dedicated tool for the owner-only CRM reset. It only prepares a confirmation card."""
+    if not db.enabled():
+        return {"error": "The database is not connected."}
+    if ctx["pending"]:
+        return {"error": "Finish or cancel the other pending change first. A reset is confirmed on its own."}
+    try:
+        counts = {r["t"]: int(r["n"]) for r in db.query(_RESET_COUNT_SQL)}
+    except Exception:
+        return {"error": "Could not read the current record counts, so no reset was prepared."}
+    total = sum(counts.values())
+    summary = "RESET: permanently delete ALL %d records from %d CRM tables" % (total, len(RESET_TABLES))
+    detail = ["%s: %d" % (t, counts.get(t, 0)) for t in RESET_TABLES]
+    detail.append("Kept: database schema, audit log, File Manager and its documents.")
+    ctx["pending"].append({"action": {"type": "reset_crm", "counts": counts},
+                           "summary": summary, "detail": detail})
+    return {"status": "awaiting_owner_confirmation", "will_do": summary}
+
+
 def store_pending(pending):
     token = secrets.token_urlsafe(9)
     db.execute("INSERT INTO pending_actions (id, actions) VALUES (%s, %s)",
                (token, Jsonb(pending)))
-    return {"type": "confirm", "id": token, "lines": [p["summary"] for p in pending]}
+    card = {"type": "confirm", "id": token, "lines": [p["summary"] for p in pending]}
+    detail = [d for p in pending for d in p.get("detail", [])]
+    if detail:
+        card["detail"] = detail
+    if any(_is_reset(p["action"]) for p in pending):
+        card["destructive"] = True
+        card["phrase"] = RESET_PHRASE  # shown so the owner can type it; the server holds the real check
+    return card
 
 
 # ---------- execution (after the owner confirms) ----------
@@ -445,6 +488,18 @@ def _execute(cur, batch, a, summary):
                     list(cols.values()) + [a["county_id"]])
         _audit(cur, batch, t, "counties", a["county_id"], dict(old), cols, summary)
 
+    elif t == "reset_crm":
+        cur.execute(_RESET_COUNT_SQL)
+        before = {r["t"]: int(r["n"]) for r in cur.fetchall()}
+        for tbl in RESET_TABLES:  # DELETE, not TRUNCATE: sequences and the schema stay untouched
+            cur.execute("DELETE FROM " + tbl)
+        cur.execute(_RESET_COUNT_SQL)
+        after = {r["t"]: int(r["n"]) for r in cur.fetchall()}
+        if any(after.values()):
+            raise ValueError("Some records remained after the reset, so nothing was changed.")
+        _audit(cur, batch, t, "crm_operational_tables", "all", before,
+               {"after": after, "shown_to_owner": a.get("counts")}, summary)
+
     elif t == "record_note":
         cur.execute("INSERT INTO activity (seller_id, property_id, kind, note) "
                     "VALUES (%s,%s,%s,%s) RETURNING id",
@@ -478,6 +533,16 @@ def confirm():
     if decision not in ("confirm", "cancel"):
         return jsonify({"message": "Invalid request."}), 400
     status = "confirmed" if decision == "confirm" else "cancelled"
+    if decision == "confirm":
+        pre = db.query(
+            "SELECT actions FROM pending_actions WHERE id = %s AND status = 'pending' "
+            "AND created_at > now() - interval '30 minutes'", (token,))
+        if pre and any(_is_reset(i.get("action")) for i in pre[0]["actions"]):
+            if len(pre[0]["actions"]) != 1:
+                return jsonify({"message": "A reset must be confirmed on its own. Nothing was changed."}), 400
+            if str(data.get("typed") or "").strip() != RESET_PHRASE:
+                return jsonify({"message": "Type the confirmation phrase exactly to confirm the reset. "
+                                           "Nothing was changed."}), 400
     rows = db.query(
         "UPDATE pending_actions SET status = %s WHERE id = %s AND status = 'pending' "
         "AND created_at > now() - interval '30 minutes' RETURNING actions",
