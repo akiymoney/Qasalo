@@ -146,7 +146,8 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
   font-weight: 600;
 }
 
-/* Status chip: one pill language everywhere, with a small live dot */
+/* Status chip: one pill language everywhere, with a small live dot.
+   Dot meaning: filled cyan = live, amber = checking, hollow ring = empty or offline. */
 .live-tag,
 .demo-pill,
 .demo-tag,
@@ -178,6 +179,8 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
 .live-tag[data-state="loading"] { color: var(--mut); }
 .live-tag[data-state="ok"] { color: var(--ink); }
 .live-tag[data-state="ok"]::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.live-tag[data-state="empty"] { color: var(--mut); }
+.live-tag[data-state="empty"]::before { background: transparent; border: 1.5px solid var(--mut); width: 8px; height: 8px; box-shadow: none; }
 .live-tag[data-state="error"] { color: var(--danger); border-color: var(--danger); }
 .live-tag[data-state="error"]::before { background: transparent; border: 1.5px solid var(--danger); width: 8px; height: 8px; box-shadow: none; }
 .demo-pill { color: var(--warn); }
@@ -202,8 +205,8 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
 .gm-card::after {
   content: "";
   position: absolute;
-  width: 24px;
-  height: 24px;
+  width: 36px;
+  height: 36px;
   pointer-events: none;
   border: 0 solid var(--accent);
 }
@@ -365,6 +368,38 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
   font-size: 0.88rem;
   font-variant-numeric: tabular-nums;
 }
+
+/* Empty state: a compact card with an icon, instead of a blank box */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 150px;
+  padding: 24px 16px;
+  text-align: center;
+  border: 1px dashed var(--edge);
+  border-radius: 16px;
+  background: var(--tl);
+  box-shadow: inset 0 1px 0 var(--hi);
+}
+.empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--mut);
+  background: var(--btn);
+  border: 1px solid var(--edge);
+  box-shadow: inset 0 1px 0 var(--hi);
+}
+.empty-icon svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.empty-state p { margin: 0; font-size: 0.88rem; font-weight: 600; color: var(--mut); }
+.empty-state[data-kind="error"] { border-color: var(--danger); }
+.empty-state[data-kind="error"] .empty-icon { color: var(--danger); border-color: var(--danger); }
+.empty-state[data-kind="loading"] p { opacity: 0.7; }
 
 /* Calendar */
 .cal-nav {
@@ -614,6 +649,7 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
 .live-tile {
   --wash: rgba(110, 170, 255, 0.3);
   position: relative;
+  container-type: inline-size;   /* lets the header row react to the tile's own width, not the screen's */
   background: linear-gradient(160deg, var(--wash), transparent 62%), var(--tl);
   border: 1px solid var(--edge);
   border-radius: 18px;
@@ -634,8 +670,10 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
   .live-tile[data-tile="contracts"] { --wash: rgba(90, 215, 170, 0.16); }
 }
 
+/* Header row: name and status pill side by side when there is room. When the tile is narrow they stack
+   (name above pill) in every tile at once, so the numbers below always line up. */
 .live-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.live-name { font-family: var(--f-head); font-weight: 600; font-size: 0.98rem; }
+.live-name { font-family: var(--f-head); font-weight: 600; font-size: 0.98rem; white-space: nowrap; }
 .live-status {
   display: inline-flex;
   align-items: center;
@@ -644,18 +682,24 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
   font-weight: 700;
   padding: 2px 10px;
   border-radius: 99px;
+  white-space: nowrap;
   background: var(--btn);
   border: 1px solid var(--edge);
   color: var(--ink);
+}
+@container (max-width: 300px) {
+  .live-top { flex-direction: column; align-items: flex-start; gap: 6px; }
 }
 .live-status::before {
   content: "";
   width: 7px;
   height: 7px;
+  flex: none;
   border-radius: 50%;
   background: var(--mut);
 }
 .live-tile[data-state="ok"] .live-status::before { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.live-tile[data-state="empty"] .live-status::before { background: transparent; border: 1.5px solid var(--mut); width: 8px; height: 8px; }
 .live-tile[data-state="error"] .live-status::before { background: transparent; border: 1.5px solid var(--danger); }
 .live-tile[data-state="loading"] .live-status::before {
   background: var(--warn);
@@ -684,6 +728,7 @@ h1, h2, h3, h4 { font-family: var(--f-head); font-weight: 600; }
   color: var(--mut);
 }
 .live-tile[data-state="loading"] .live-value { opacity: 0.4; }
+.live-tile[data-state="empty"] .live-value { opacity: 0.55; }
 .live-tile[data-state="error"] .live-value { opacity: 0.45; }
 .live-note { margin: 10px 0 0; font-size: 0.82rem; font-weight: 600; color: var(--danger); }
 
