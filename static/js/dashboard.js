@@ -9,6 +9,7 @@
 
   var note = document.getElementById("live-note");
   var tag = document.getElementById("live-tag");
+  var headerTag = document.getElementById("header-live-tag");
   var els = {};
   ["research", "seller_relations", "contracts"].forEach(function (key) {
     var tile = root.querySelector('[data-tile="' + key + '"]');
@@ -21,6 +22,20 @@
       updated: tile.querySelector(".live-updated")
     };
   });
+
+  // The header chip tells the truth about the connection: it follows the same state as the summary chip.
+  var HEADER_TEXT = {
+    loading: "Connecting\u2026",
+    ok: "Live workspace",
+    empty: "Workspace ready \u00b7 no records",
+    error: "Offline"
+  };
+  function setHeaderTag(state) {
+    if (!headerTag) return;
+    headerTag.setAttribute("data-state", state);
+    headerTag.textContent = HEADER_TEXT[state] || HEADER_TEXT.loading;
+  }
+  setHeaderTag("loading");
 
   // ---------- Pipeline card ----------
   var PIPE_COLORS = {
@@ -42,13 +57,28 @@
     pipeTag.textContent = text;
   }
 
-  function pipeMessage(text) {
+  // Small static icons for the empty state (constant strings, no user data)
+  var ICONS = {
+    empty: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 7.5l8-4 8 4v9l-8 4-8-4z"/><path d="M4 7.5l8 4 8-4M12 11.5v9"/></svg>',
+    loading: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8"/><path d="M12 7.5V12l3 2"/></svg>',
+    error: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v5.5M12 16.5v.01"/></svg>'
+  };
+
+  function pipeMessage(text, kind) {
     if (!pipeBox) return;
+    kind = kind || "empty";
     pipeBox.textContent = "";
+    var wrap = document.createElement("div");
+    wrap.className = "empty-state";
+    wrap.setAttribute("data-kind", kind);
+    var icon = document.createElement("span");
+    icon.className = "empty-icon";
+    icon.innerHTML = ICONS[kind] || ICONS.empty;
     var p = document.createElement("p");
-    p.className = "cal-selected";
     p.textContent = text;
-    pipeBox.appendChild(p);
+    wrap.appendChild(icon);
+    wrap.appendChild(p);
+    pipeBox.appendChild(wrap);
   }
 
   function renderPipeline(rows) {
@@ -84,7 +114,7 @@
   }
 
   setPipeTag("loading", "Checking\u2026");
-  pipeMessage("Loading\u2026");
+  pipeMessage("Loading\u2026", "loading");
 
   // ---------- Shared helpers ----------
   var lastOk = null;
@@ -115,6 +145,7 @@
     if (!tag) return;
     tag.setAttribute("data-state", state);
     tag.textContent = text;
+    setHeaderTag(state);
   }
 
   function setNote(text) {
@@ -136,7 +167,7 @@
     updateLabels();
     setTag("error", "Offline");
     setPipeTag("error", "Offline");
-    pipeMessage("Live data unavailable.");
+    pipeMessage("Live data unavailable.", "error");
     setNote(message);
   }
 
@@ -155,7 +186,7 @@
       });
       setTag("empty", "No records");
       setPipeTag("empty", "No records");
-      pipeMessage("No records found.");
+      pipeMessage("No records found. Add your first property and it will show up here.", "empty");
       updateLabels();
       return;
     }
@@ -182,7 +213,7 @@
       renderPipeline(d.pipeline);
       setPipeTag("ok", "Live from database");
     } else {
-      pipeMessage("Stage data unavailable.");
+      pipeMessage("Stage data unavailable.", "error");
       setPipeTag("error", "Offline");
     }
   }
