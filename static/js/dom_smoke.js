@@ -24,6 +24,13 @@ const REP = { type: "csv_report", id: "abcdefghijklmnop", run: "deadbeef", filen
   dnc: { status: "not_completed", detail: "The database could not be reached, so Do Not Contact screening could not run." },
   rules_not_run: ["Missing mailing address check: no address column is mapped."], notes: ["1 column(s) were not recognised and are kept unchanged."], has_review_file: true };
 
+// Save-step replies (what /api/csv/save returns). Only ids go up; only statuses and counts come back.
+const SAVE_NC = { type: "csv_save", id: "abcdefghijklmnop", run: "deadbeef", cleaning_status: "completed", storage_status: "not_configured", rules_version: "1",
+  message: "Saving is not set up yet (object storage is not configured). Your cleaned file is still available to download.", files: {} };
+const f_ok = { status: "saved", detail: "Saved and verified.", size_bytes: 10, sha256: "ab" };
+const SAVE_OK = { type: "csv_save", id: "abcdefghijklmnop", run: "deadbeef", cleaning_status: "completed", storage_status: "saved", rules_version: "1",
+  message: "Saved: the files are stored with the run record.", files: { original: f_ok, clean: f_ok, review: f_ok } };
+
 // Builds a fresh page. rich=true supplies window/document events, sessionStorage, navigator, performance.
 function boot(o) {
   o = o || {};
@@ -46,7 +53,7 @@ function boot(o) {
     win.sessionStorage = o.store;
   }
   const fetchStub = o.fetch || (async (url, opts) => {
-    const json = url.startsWith("/api/csv/upload") ? UP : url.startsWith("/api/csv/clean") ? REP : { headers: UP.headers, rows: [["A", "1 St", "9", "X", "n"]] };
+    const json = url.startsWith("/api/csv/upload") ? UP : url.startsWith("/api/csv/clean") ? REP : url.startsWith("/api/csv/save") ? SAVE_NC : { headers: UP.headers, rows: [["A", "1 St", "9", "X", "n"]] };
     return { ok: true, status: 200, json: async () => json };
   });
   const ctx = { document: doc, fetch: async (u, op) => { calls.push({ url: u, opts: op }); return fetchStub(u, op); }, FormData: class { constructor() { this.d = {}; } append(k, v) { this.d[k] = v; } }, encodeURIComponent, Number, JSON, window: win, console };
@@ -245,6 +252,81 @@ function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === 
   pick(tb, mkFile("ok.csv", 10, true)); await tick(); await tick();
   ok("sendBeacon throwing never breaks the upload", /File ready: county\.csv/.test(tb.body.textContent));
   ok("beacon requests are the only extra network calls (fetch is untouched)", q.calls.every(c => !/\/api\/diag/.test(c.url)));
+
+  console.log("\nPart 3: saving a run (separate step after the report)");
+  const defaultFetch = async (url) => ({ ok: true, status: 200, json: async () => url.startsWith("/api/csv/upload") ? UP : url.startsWith("/api/csv/clean") ? REP : SAVE_NC });
+  async function runFlow(saveFn) {
+    const pg = boot({ fetch: async (url, opts) => url.startsWith("/api/csv/save") ? saveFn(url, opts) : defaultFetch(url) });
+    pg.fileInput.files = [{ name: "county.csv", size: 1000 }];
+    (pg.fileInput.listeners.change || []).forEach(f => f());
+    await tick();
+    pg.body.find(e => e.className === "btn" && e._text === "Confirm mapping and clean")[0].click();
+    await tick(); await tick(); await tick();
+    return pg;
+  }
+  const respond = (obj, status) => async () => ({ ok: !status || status < 400, status: status || 200, json: async () => obj });
+  const saveCalls = pg => pg.calls.filter(c => c.url === "/api/csv/save");
+  const retryBtn = pg => pg.body.find(e => e.tag === "button" && e._text === "Try saving again");
+
+  // 3a. default flow from Part 1 (stub answers not_configured)
+  const firstSave = calls.findIndex(c => c.url === "/api/csv/save");
+  ok("no save request is made before cleaning finishes", firstSave > calls.findIndex(c => c.url === "/api/csv/clean") && calls.findIndex(c => c.url === "/api/csv/save") !== -1);
+  ok("exactly one save request per cleaning run", calls.filter(c => c.url === "/api/csv/save").length === 1);
+  const saveBody = JSON.parse(calls[firstSave].opts.body);
+  ok("save request carries only the upload id and run id (no cell values)", JSON.stringify(Object.keys(saveBody).sort()) === '["id","run"]' && saveBody.id === REP.id && saveBody.run === REP.run, JSON.stringify(saveBody));
+  ok("save request is a POST with JSON", calls[firstSave].opts.method === "POST" && calls[firstSave].opts.headers["Content-Type"] === "application/json");
+
+  // 3b. not configured
+  const nc = await runFlow(respond(SAVE_NC));
+  ok("not_configured is shown as 'not set up', not as a failure", /Saving is not set up yet/.test(nc.body.textContent) && !/not saved/i.test(nc.body.textContent));
+  ok("not_configured offers no retry button", retryBtn(nc).length === 0);
+  ok("downloads still present when saving is not configured", nc.body.find(e => e.tag === "a").length === 2 && /Counts reconcile/.test(nc.body.textContent));
+
+  // 3c. saved
+  const sv = await runFlow(respond(SAVE_OK));
+  const sv_t = sv.body.textContent;
+  ok("saved: per-file status shown for original, cleaned and needs-review", /Original: saved/.test(sv_t) && /Cleaned: saved/.test(sv_t) && /Needs-review: saved/.test(sv_t));
+  ok("saved: no retry button", retryBtn(sv).length === 0);
+
+  // 3d. review file not needed
+  const nr = await runFlow(respond(Object.assign({}, SAVE_OK, { files: { original: f_ok, clean: f_ok, review: { status: "not_applicable", detail: "No rows needed review." } } })));
+  ok("review not applicable is shown as 'not needed'", /Needs-review: not needed/.test(nr.body.textContent) && /Original: saved/.test(nr.body.textContent));
+
+  // 3e. partial, then retry succeeds
+  let attempt = 0;
+  const pr3 = await runFlow(async () => {
+    attempt++;
+    const body = attempt === 1
+      ? Object.assign({}, SAVE_OK, { storage_status: "partial", message: "Some files were saved and some were not. Saving again will retry only the missing ones.",
+          files: { original: f_ok, clean: f_ok, review: { status: "failed", detail: "Storage error (EndpointConnectionError)." } } })
+      : SAVE_OK;
+    return { ok: true, status: 200, json: async () => body };
+  });
+  ok("partial: failed file is named with its reason", /Needs-review: not saved \(Storage error/.test(pr3.body.textContent) && /Original: saved/.test(pr3.body.textContent));
+  ok("partial: retry button offered", retryBtn(pr3).length === 1);
+  retryBtn(pr3)[0].click(); await tick(); await tick();
+  ok("retry sends a second save request with the same ids only", saveCalls(pr3).length === 2 && saveCalls(pr3)[1].opts.body === saveCalls(pr3)[0].opts.body);
+  ok("retry that succeeds shows saved and removes the retry button", /Needs-review: saved/.test(pr3.body.textContent) && retryBtn(pr3).length === 0);
+
+  // 3f. server says nothing could be saved
+  const fl = await runFlow(respond(Object.assign({}, SAVE_OK, { storage_status: "failed", message: "Nothing could be saved. Your cleaned file is still available to download.", files: {} })));
+  ok("failed: honest message and retry offered", /Nothing could be saved/.test(fl.body.textContent) && retryBtn(fl).length === 1);
+
+  // 3g. error replies and network trouble never hide the report or downloads
+  const er = await runFlow(respond({ error: "That run was not found. It may have expired; run the cleaning again." }, 404));
+  ok("404 error text is shown and the report stays", /That run was not found/.test(er.body.textContent) && /Counts reconcile/.test(er.body.textContent));
+  const e401 = await runFlow(respond({ reply: "Your session expired. Reload the page and log in.", cards: [] }, 401));
+  ok("401 shows the session message", /Your session expired/.test(e401.body.textContent));
+  const net = await runFlow(async () => { throw new Error("offline"); });
+  ok("network failure: says it could not confirm, keeps downloads, offers retry",
+    /Couldn't confirm the save/.test(net.body.textContent) && net.body.find(e => e.tag === "a").length === 2 && retryBtn(net).length === 1);
+  const junk = await runFlow(async () => ({ ok: true, status: 200, json: async () => { throw new Error("bad json"); } }));
+  ok("unreadable save reply does not break the page", /Couldn't confirm the save/.test(junk.body.textContent) && /Counts reconcile/.test(junk.body.textContent));
+
+  // 3h. server text is rendered as text, never as HTML
+  const xss = await runFlow(respond(Object.assign({}, SAVE_OK, { message: "<script>x</script>" })));
+  ok("save message is rendered as text, not HTML", xss.body.find(e => e.tag === "script").length === 0 && /<script>x<\/script>/.test(xss.body.textContent));
+
 
   console.log(fail ? "\n" + fail + " FAILED" : "\nAll chat.js smoke checks passed");
   process.exit(fail ? 1 : 0);

@@ -1,4 +1,6 @@
 import os
+import json
+import logging
 import datetime
 from contextlib import contextmanager
 
@@ -317,6 +319,64 @@ CREATE TABLE IF NOT EXISTS file_operations (
 
 # One query, one connection: every home-screen count comes from here.
 # (Unchanged on purpose: the tiles must show the same counts as before.)
+# Durable CSV run records. Kept apart from SCHEMA on purpose: init_db() applies it in its
+# own connection and never raises, so a problem here cannot stop the rest of the app starting.
+# Rows are never deleted. Counts, mapping and per-file checksums are write-once.
+RUN_RECORDS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS csv_run_records (
+    id BIGSERIAL PRIMARY KEY,
+    upload_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    rules_version TEXT NOT NULL,
+    cleaning_status TEXT NOT NULL DEFAULT 'completed' CHECK (cleaning_status = 'completed'),
+    storage_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (storage_status IN ('pending','saved','partial','failed','not_configured')),
+    original_filename TEXT NOT NULL,
+    counts JSONB NOT NULL,
+    mapping JSONB NOT NULL,
+    dnc JSONB NOT NULL,
+    files JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (upload_id, run_id)
+);
+CREATE OR REPLACE FUNCTION csv_run_records_guard()
+RETURNS TRIGGER AS $$
+DECLARE k TEXT;
+BEGIN
+    IF TG_OP IN ('DELETE', 'TRUNCATE') THEN
+        RAISE EXCEPTION 'csv_run_records rows cannot be deleted';
+    END IF;
+    IF NEW.upload_id IS DISTINCT FROM OLD.upload_id
+       OR NEW.run_id IS DISTINCT FROM OLD.run_id
+       OR NEW.rules_version IS DISTINCT FROM OLD.rules_version
+       OR NEW.original_filename IS DISTINCT FROM OLD.original_filename
+       OR NEW.counts IS DISTINCT FROM OLD.counts
+       OR NEW.mapping IS DISTINCT FROM OLD.mapping
+       OR NEW.dnc IS DISTINCT FROM OLD.dnc
+       OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'csv_run_records identity, counts and mapping are write-once';
+    END IF;
+    FOREACH k IN ARRAY ARRAY['original', 'clean', 'review'] LOOP
+        IF OLD.files -> k ->> 'status' = 'saved'
+           AND (NEW.files -> k) IS DISTINCT FROM (OLD.files -> k) THEN
+            RAISE EXCEPTION 'a saved file entry cannot be changed';
+        END IF;
+    END LOOP;
+    RETURN NEW;
+END; $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_csv_run_records_guard ON csv_run_records;
+CREATE TRIGGER trg_csv_run_records_guard
+    BEFORE UPDATE OR DELETE ON csv_run_records
+    FOR EACH ROW EXECUTE FUNCTION csv_run_records_guard();
+DROP TRIGGER IF EXISTS trg_csv_run_records_no_truncate ON csv_run_records;
+CREATE TRIGGER trg_csv_run_records_no_truncate
+    BEFORE TRUNCATE ON csv_run_records
+    FOR EACH STATEMENT EXECUTE FUNCTION csv_run_records_guard();
+"""
+
+
 DASHBOARD_SQL = """
 SELECT
     (SELECT COUNT(*) FROM properties) AS properties_total,
@@ -381,6 +441,43 @@ def init_db():
     with _conn() as conn:
         with conn.cursor() as cur:
             cur.execute(SCHEMA)
+    # Separate connection and never fatal: see RUN_RECORDS_SCHEMA.
+    try:
+        with _conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(RUN_RECORDS_SCHEMA)
+    except Exception:
+        logging.getLogger("qasalo.db").exception("csv_run_records schema could not be applied")
+
+
+# ---- CSV run records (insert, read, and update the storage state only; never delete) ----
+
+_RUN_COLS = ("upload_id, run_id, rules_version, cleaning_status, storage_status, original_filename, "
+             "counts, mapping, dnc, files, created_at, updated_at")
+
+
+def run_record_get(upload_id, run_id):
+    rows = query("SELECT " + _RUN_COLS + " FROM csv_run_records WHERE upload_id = %s AND run_id = %s",
+                 (upload_id, run_id))
+    return rows[0] if rows else None
+
+
+def run_record_create(upload_id, run_id, rules_version, filename, counts, mapping, dnc, files):
+    """Insert once. If the run already has a record, the existing row is left exactly as it is."""
+    execute(
+        "INSERT INTO csv_run_records (upload_id, run_id, rules_version, original_filename, "
+        "counts, mapping, dnc, files) VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb) "
+        "ON CONFLICT (upload_id, run_id) DO NOTHING",
+        (upload_id, run_id, rules_version, filename, json.dumps(counts), json.dumps(mapping),
+         json.dumps(dnc), json.dumps(files)))
+    return run_record_get(upload_id, run_id)
+
+
+def run_record_set_storage(upload_id, run_id, storage_status, files):
+    execute(
+        "UPDATE csv_run_records SET storage_status = %s, files = %s::jsonb, updated_at = now() "
+        "WHERE upload_id = %s AND run_id = %s",
+        (storage_status, json.dumps(files), upload_id, run_id))
 
 
 def dashboard_summary():

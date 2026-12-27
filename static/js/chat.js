@@ -573,6 +573,8 @@
     dl("Download cleaned CSV", "clean");
     if (rep.has_review_file) dl("Download needs-review CSV", "review");
     card.appendChild(links);
+    const saveBox = el("div", "");
+    card.appendChild(saveBox);
     body.appendChild(card);
     body.scrollTop = body.scrollHeight;
 
@@ -580,6 +582,57 @@
     history.push({ role: "assistant", content: "[System] A CSV was cleaned: " + rep.total_rows +
       " rows, " + e.total + " removed, " + k.total + " kept (" + k.flagged +
       " flagged for review). Do Not Contact screening: " + rep.dnc.status + "." });
+
+    // Saving is its own step, started once the report is on screen. Cleaning never waits on it,
+    // and the downloads above work whatever the result is.
+    saveRun(rep, saveBox);
+  }
+
+  // Ask the server to keep the original, cleaned and review files with a run record.
+  // The request carries only the ids; the server uses its own copy of the counts and mapping.
+  const SAVE_LABELS = { original: "Original", clean: "Cleaned", review: "Needs-review" };
+  async function saveRun(rep, box) {
+    function show(text, tone) {
+      box.textContent = "";
+      const colors = { ok: "background:#e6f6ec;color:#1d6b47;", warn: "background:#fff4dc;color:#8a5a00;",
+                       bad: "background:#fdeceb;color:#b3261e;", wait: "background:#f1f3f8;color:#33415c;" };
+      box.style.cssText = "margin-top:10px;padding:6px 8px;border-radius:8px;font-size:0.8rem;" + (colors[tone] || colors.wait);
+      box.appendChild(el("div", "font-weight:600;", text));
+    }
+    function retry() {
+      const b = el("button", "margin-top:6px;", "Try saving again");
+      b.type = "button";
+      b.className = "btn";
+      b.addEventListener("click", function () { saveRun(rep, box); });
+      box.appendChild(b);
+    }
+    show("Saving a copy of this run...", "wait");
+    try {
+      const res = await fetch("/api/csv/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: rep.id, run: rep.run })
+      });
+      const d = await res.json();
+      if (!res.ok || d.error) {
+        show(d.error || d.reply || "Couldn't save this run.", "bad");
+        return;
+      }
+      const tone = d.storage_status === "saved" ? "ok" : (d.storage_status === "not_configured" ? "warn" : "bad");
+      show(d.message || ("Save status: " + d.storage_status), tone);
+      Object.keys(SAVE_LABELS).forEach(function (k) {
+        const f = d.files && d.files[k];
+        if (!f) return;
+        const word = f.status === "saved" ? "saved" : f.status === "not_applicable" ? "not needed" :
+                     f.status === "failed" ? "not saved" : "waiting";
+        box.appendChild(el("div", "margin-top:2px;font-weight:400;",
+          SAVE_LABELS[k] + ": " + word + (f.status === "failed" && f.detail ? " (" + f.detail + ")" : "")));
+      });
+      if (d.storage_status === "partial" || d.storage_status === "failed" || d.storage_status === "pending") retry();
+    } catch (err) {
+      show("Couldn't confirm the save (connection problem). Your downloads still work.", "bad");
+      retry();
+    }
   }
 
   async function handleFile(file) {
