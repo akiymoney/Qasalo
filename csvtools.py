@@ -13,6 +13,7 @@ import re
 import csv
 import json
 import time
+import hashlib
 import codecs
 import secrets
 import tempfile
@@ -28,6 +29,15 @@ MAX_ROWS = 100000
 MAX_COLS = 200
 KEEP_SECONDS = 24 * 3600
 UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "qasalo_csv")
+
+# Bump by hand whenever ANY cleaning rule changes (run_clean, DNC matching, column detection,
+# formula neutralising). Every saved run record carries this number so an old run can be read
+# against the rules that produced it. test_csv_acceptance.py section 10 fails if the cleaning
+# code changes while this number stays the same.
+RULES_VERSION = "1"
+STORAGE_PREFIX = "csv-runs"
+# (record key, object name). Keys are fixed per run, so a retry targets the same objects.
+FILE_KINDS = (("original", "original.csv"), ("clean", "cleaned.csv"), ("review", "needs-review.csv"))
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{16,32}$")
 RUN_RE = re.compile(r"^[a-f0-9]{8}$")
@@ -679,3 +689,166 @@ def download(fid, run, kind):
                      download_name="%s_%s%s.csv" % (base, "cleaned" if kind == "clean" else "needs-review", suffix))
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+# ---------- saving a run (separate from cleaning) ----------
+# The cleaning route above never touches the database or object storage. Saving is its own
+# step: the page calls /api/csv/save after the report appears. A run record is written FIRST,
+# then each file is stored under a fixed key. Nothing here deletes or overwrites anything.
+
+def _storage_module():
+    """Imported only when a save is attempted, so a missing storage library cannot stop the app."""
+    try:
+        import storage
+    except Exception:
+        return None
+    return storage
+
+
+def _src_path(fid, run, kind):
+    return _p(fid + ".csv") if kind == "original" else _p("%s_%s_%s.csv" % (fid, run, kind))
+
+
+def _object_key(fid, run, name):
+    return "%s/%s/%s/%s" % (STORAGE_PREFIX, fid, run, name)
+
+
+def _read_report(fid, run):
+    try:
+        with open(_p("%s_%s.json" % (fid, run)), "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _record_counts(rep):
+    """Counts and labels taken from the server's own report. No cell values."""
+    keys = ("total_rows", "blank_rows_skipped", "excluded", "retained", "flagged_breakdown",
+            "held_for_review", "review_rows", "has_review_file", "reconciles", "file_county")
+    return {k: rep.get(k) for k in keys}
+
+
+def _record_mapping(rep):
+    idxs = rep.get("mapping_indexes") or {}
+    return [{"role": m["role"], "column_index": idxs.get(m["role"]), "header": m.get("header")}
+            for m in rep.get("mapping", [])]
+
+
+def _overall_status(files):
+    live = [f["status"] for f in files.values() if f["status"] != "not_applicable"]
+    if live and all(s == "saved" for s in live):
+        return "saved"
+    if any(s == "saved" for s in live):
+        return "partial"
+    return "failed"
+
+
+def _save_reply(fid, run, status, files, message, rules_version=None):
+    return {
+        "type": "csv_save", "id": fid, "run": run, "cleaning_status": "completed",
+        "storage_status": status, "rules_version": rules_version or RULES_VERSION,
+        "message": message,
+        "files": {k: {"status": v.get("status"), "detail": v.get("detail", ""),
+                      "size_bytes": v.get("size_bytes"), "sha256": v.get("sha256")}
+                  for k, v in (files or {}).items()},
+    }
+
+
+def _store_one(st, key, data, sha):
+    """Write one object, never replacing one. An existing key is accepted only if its bytes
+    hash to the same SHA-256. A new object is read back and checked before it counts as saved."""
+    existed = False
+    try:
+        try:
+            st.put(key, data, "text/csv")
+        except FileExistsError:
+            existed = True
+        stored = st.get(key)
+    except Exception as exc:
+        return "failed", "Storage error (%s)." % type(exc).__name__
+    if hashlib.sha256(stored).hexdigest() != sha:
+        if existed:
+            return "failed", "A different file already exists at this location. It was not changed."
+        return "failed", "The stored copy did not match on read-back."
+    return "saved", ("Already stored; checksum matches." if existed else "Saved and verified.")
+
+
+@bp.route("/api/csv/save", methods=["POST"])
+def save_run():
+    _sweep()
+    data = request.get_json(silent=True) or {}
+    fid, run = str(data.get("id") or ""), str(data.get("run") or "")
+    if not ID_RE.match(fid) or not RUN_RE.match(run):
+        return _fail("Invalid request.")
+
+    st = _storage_module()
+    if st is None or not st.enabled():
+        return _json(_save_reply(fid, run, "not_configured", {},
+                                 "Saving is not set up yet (object storage is not configured). "
+                                 "Your cleaned file is still available to download."))
+    if not db.enabled():
+        return _json(_save_reply(fid, run, "not_configured", {},
+                                 "Saving is not set up yet (the database is not connected). "
+                                 "Your cleaned file is still available to download."))
+
+    try:
+        rec = db.run_record_get(fid, run)
+    except Exception:
+        return _json(_save_reply(fid, run, "failed", {},
+                                 "The run record store could not be reached. Nothing was saved."))
+    if rec and rec.get("storage_status") == "saved":
+        return _json(_save_reply(fid, run, "saved", rec["files"], "This run is already saved.",
+                                 rec.get("rules_version")))
+
+    if rec is None:
+        rep, meta = _read_report(fid, run), _read_meta(fid)
+        if not rep or not meta:
+            return _fail("That run was not found. It may have expired; run the cleaning again.", 404)
+        files = {}
+        for kind, _name in FILE_KINDS:
+            na = kind == "review" and not rep.get("has_review_file")
+            files[kind] = {"status": "not_applicable" if na else "pending",
+                           "detail": "No rows needed review." if na else ""}
+        try:
+            rec = db.run_record_create(
+                fid, run, RULES_VERSION, meta.get("filename") or rep.get("filename") or "",
+                _record_counts(rep), _record_mapping(rep),
+                {"status": rep["dnc"]["status"], "detail": rep["dnc"]["detail"]}, files)
+        except Exception:
+            rec = None
+        if not rec:
+            return _json(_save_reply(fid, run, "failed", {},
+                                     "The run record could not be created, so no files were stored."))
+
+    files = json.loads(json.dumps(rec["files"]))   # work on a copy
+    for kind, name in FILE_KINDS:
+        entry = files.get(kind) or {"status": "pending", "detail": ""}
+        files[kind] = entry
+        if entry["status"] in ("saved", "not_applicable"):
+            continue
+        path = _src_path(fid, run, kind)
+        try:
+            with open(path, "rb") as fh:
+                body = fh.read()
+        except OSError:
+            entry.update(status="failed", detail="The temporary copy expired before it could be saved.")
+            continue
+        sha = hashlib.sha256(body).hexdigest()
+        if entry.get("sha256") and entry["sha256"] != sha:
+            entry.update(status="failed", detail="The file no longer matches the checksum recorded earlier.")
+            continue
+        entry.update(key=_object_key(fid, run, name), sha256=sha, size_bytes=len(body))
+        status, detail = _store_one(st, entry["key"], body, sha)
+        entry.update(status=status, detail=detail)
+
+    overall = _overall_status(files)
+    try:
+        db.run_record_set_storage(fid, run, overall, files)
+    except Exception:
+        return _json(_save_reply(fid, run, "pending", files,
+                                 "Files were stored but the run record could not be updated. "
+                                 "Saving again is safe.", rec.get("rules_version")))
+    msg = {"saved": "Saved: the files are stored with the run record.",
+           "partial": "Some files were saved and some were not. Saving again will retry only the missing ones.",
+           "failed": "Nothing could be saved. Your cleaned file is still available to download."}[overall]
+    return _json(_save_reply(fid, run, overall, files, msg, rec.get("rules_version")))

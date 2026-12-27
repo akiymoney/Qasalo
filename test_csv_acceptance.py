@@ -284,5 +284,320 @@ check("login page open", client(False).get("/login").status_code == 200)
 check("chat route still guarded", client(False).post("/api/chat", json={}).status_code == 401)
 check("crm confirm route still registered", any(str(rule) == "/api/confirm" for rule in app.url_map.iter_rules()))
 
+
+print("10. Durable run records (separate save step; fake storage and fake run-record table)")
+import copy, inspect, importlib.util
+
+# --- fakes -------------------------------------------------------------------------------
+class FakeStorage(types.ModuleType):
+    """In-memory stand-in for storage.py. put() refuses an existing key, like the real one.
+    It has no delete on purpose: QASALO has none."""
+    def __init__(self):
+        super().__init__("storage")
+        self.objects, self.calls, self.on = {}, [], True
+        self.put_error = lambda key: None      # return an exception to raise for that key
+        self.corrupt_get = set()
+        self.overwrites = 0
+    def enabled(self): return self.on
+    def put(self, key, data, content_type="application/octet-stream"):
+        self.calls.append(("put", key))
+        err = self.put_error(key)
+        if err:
+            raise err
+        if key in self.objects:
+            raise FileExistsError("exists")
+        self.objects[key] = bytes(data)
+    def get(self, key):
+        self.calls.append(("get", key))
+        data = self.objects[key]
+        return data + b"x" if key in self.corrupt_get else data
+    def puts(self): return [k for (op, k) in self.calls if op == "put"]
+
+
+class FakeRuns:
+    """In-memory run-record table. Mirrors what the SQL guard enforces: write-once identity,
+    counts and mapping; a saved file entry may never change; no deletes."""
+    def __init__(self):
+        self.rows, self.log, self.fail = {}, [], set()
+    def get(self, u, r):
+        if "get" in self.fail: raise RuntimeError("db down")
+        row = self.rows.get((u, r))
+        return copy.deepcopy(row) if row else None
+    def create(self, u, r, rules_version, filename, counts, mapping, dnc, files):
+        self.log.append("create")
+        if "create" in self.fail: raise RuntimeError("db down")
+        if (u, r) not in self.rows:
+            self.rows[(u, r)] = json.loads(json.dumps({
+                "upload_id": u, "run_id": r, "rules_version": rules_version, "cleaning_status": "completed",
+                "storage_status": "pending", "original_filename": filename, "counts": counts,
+                "mapping": mapping, "dnc": dnc, "files": files}))
+        return self.get(u, r)
+    def set_storage(self, u, r, status, files):
+        self.log.append("update")
+        if "update" in self.fail: raise RuntimeError("db down")
+        row = self.rows[(u, r)]
+        for k, old in row["files"].items():
+            if old.get("status") == "saved":
+                assert files[k] == old, "a saved file entry changed"
+        row["storage_status"], row["files"] = status, json.loads(json.dumps(files))
+
+fs, runs = FakeStorage(), FakeRuns()
+sys.modules["storage"] = fs
+db.run_record_get, db.run_record_create, db.run_record_set_storage = runs.get, runs.create, runs.set_storage
+c10 = client()
+
+def fresh(text=BASE, name="rr.csv"):
+    up = upload(c10, text, name).get_json()
+    return up, clean(c10, up).get_json()
+
+def save(rep, extra=None, cc=None):
+    return (cc or c10).post("/api/csv/save", json=dict({"id": rep["id"], "run": rep["run"]}, **(extra or {})))
+
+def reset_fakes():
+    fs.objects.clear(); fs.calls.clear(); fs.on = True; fs.put_error = lambda key: None; fs.corrupt_get.clear()
+    runs.rows.clear(); runs.log.clear(); runs.fail.clear()
+    db_state["mode"] = "ok"
+
+def key_of(rep, name): return "csv-runs/%s/%s/%s" % (rep["id"], rep["run"], name)
+
+# --- 10a rules version ---------------------------------------------------------------
+PINNED = ("1", "01532559e33f16ea")   # (RULES_VERSION, fingerprint of the cleaning code)
+def fingerprint():
+    h = hashlib.sha256()
+    for fn in (csvtools.run_clean, csvtools._dnc_verdict, csvtools._load_dnc, csvtools._safe_cell, csvtools.detect_mapping):
+        text = "\n".join(l.rstrip() for l in inspect.getsource(fn).replace("\r\n", "\n").split("\n")).strip()
+        h.update(text.encode())
+    return h.hexdigest()[:16]
+print("   cleaning-logic fingerprint:", fingerprint(), " RULES_VERSION:", csvtools.RULES_VERSION)
+check("RULES_VERSION is a non-empty string", isinstance(csvtools.RULES_VERSION, str) and csvtools.RULES_VERSION != "")
+check("cleaning code is unchanged since RULES_VERSION was last bumped (if this fails: change the number in csvtools.py, then update PINNED here)",
+      (csvtools.RULES_VERSION, fingerprint()) == PINNED, (csvtools.RULES_VERSION, fingerprint()))
+
+# --- 10b cleaning stays independent ------------------------------------------------------
+class Trap(types.ModuleType):
+    def __getattr__(self, n): raise AssertionError("storage touched during cleaning: " + n)
+hits = []
+def trap(*a, **k): hits.append(1); raise AssertionError("database write during cleaning")
+real_exec, real_tx = db.execute, db.tx
+saved_fns = (db.run_record_get, db.run_record_create, db.run_record_set_storage)
+sys.modules["storage"] = Trap("storage")
+db.execute = db.tx = db.run_record_get = db.run_record_create = db.run_record_set_storage = trap
+up_t, rep_t = fresh()
+db.execute, db.tx = real_exec, real_tx
+db.run_record_get, db.run_record_create, db.run_record_set_storage = saved_fns
+sys.modules["storage"] = fs
+check("cleaning works with storage and every database write trapped", rep_t.get("reconciles") is True and not hits, rep_t)
+check("clean route and run_clean contain no storage or run-record calls",
+      not any(w in inspect.getsource(f) for f in (csvtools.clean, csvtools.run_clean)
+              for w in ("storage", "run_record", "db.execute", "db.tx", "put(")))
+check("clean report is unchanged in shape: no storage_status in it", "storage_status" not in rep_t)
+
+# --- 10c not configured ------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+check("save requires login", save(rep, cc=client(False)).status_code == 401)
+fs.on = False
+r = save(rep); d = r.get_json()
+check("storage not configured: reports not_configured (200, not an error)", r.status_code == 200 and d["storage_status"] == "not_configured", d)
+check("not_configured: cleaning_status stays completed", d["cleaning_status"] == "completed")
+check("not_configured: nothing written to storage or the run-record table", not fs.objects and not [x for x in fs.calls if x[0] == "put"] and not runs.rows and not runs.log)
+check("not_configured: downloads still work", c10.get("/api/csv/download/%s/%s/clean" % (rep["id"], rep["run"])).status_code == 200)
+sys.modules["storage"] = None            # simulates the storage library not being installed
+d = save(rep).get_json()
+check("storage library missing: not_configured, app keeps working", d["storage_status"] == "not_configured", d)
+sys.modules["storage"] = fs
+fs.on = True; db_state["mode"] = "off"
+d = save(rep).get_json()
+check("database not connected: not_configured and storage untouched", d["storage_status"] == "not_configured" and not fs.calls and not runs.log, d)
+db_state["mode"] = "ok"
+
+# --- 10d happy path ----------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+check("test list produces a review file", rep["has_review_file"] is True)
+hostile = {"counts": {"total_rows": 999999}, "mapping": [{"role": "owner", "column_index": 9}], "storage_status": "saved",
+           "rules_version": "99", "cleaning_status": "failed", "files": {"original": {"status": "saved"}}}
+r = save(rep, hostile); d = r.get_json()
+check("save succeeds when storage and database are configured", r.status_code == 200 and d["storage_status"] == "saved", d)
+check("cleaning_status is completed", d["cleaning_status"] == "completed")
+check("per-file status: original, clean, review all saved", all(d["files"][k]["status"] == "saved" for k in ("original", "clean", "review")), d["files"])
+check("record is created before any file is written", runs.log[0] == "create" and fs.calls[0][0] == "put")
+for kind, name, path in (("original", "original.csv", os.path.join(csvtools.UPLOAD_DIR, up["id"] + ".csv")),
+                         ("clean", "cleaned.csv", out_path(rep, "clean")), ("review", "needs-review.csv", out_path(rep, "review"))):
+    body = open(path, "rb").read()
+    check("%s: stored bytes equal the file, checksum and size match" % kind,
+          fs.objects.get(key_of(rep, name)) == body and d["files"][kind]["sha256"] == hashlib.sha256(body).hexdigest()
+          and d["files"][kind]["size_bytes"] == len(body))
+check("exactly three objects stored, under per-run keys", sorted(fs.objects) == sorted(key_of(rep, n) for n in ("original.csv", "cleaned.csv", "needs-review.csv")))
+rec = runs.rows[(rep["id"], rep["run"])]
+check("record: rules version and cleaning/storage status", rec["rules_version"] == csvtools.RULES_VERSION and rec["cleaning_status"] == "completed" and rec["storage_status"] == "saved")
+check("record: counts come from the server's report, not the request",
+      rec["counts"]["total_rows"] == rep["total_rows"] and rec["counts"]["excluded"] == rep["excluded"]
+      and rec["counts"]["retained"] == rep["retained"] and rec["counts"]["review_rows"] == rep["review_rows"]
+      and rec["counts"]["held_for_review"] == rep["held_for_review"])
+check("record: mapping comes from the server's report (role, column index, header)",
+      all(m["column_index"] == rep["mapping_indexes"][m["role"]] for m in rec["mapping"]) and any(m["header"] == "Owner Name" for m in rec["mapping"]))
+check("record: hostile values in the request were ignored", rec["counts"]["total_rows"] != 999999 and rec["rules_version"] != "99")
+blob = json.dumps(rec)
+leaks = [v for v in ("Ann Lee", "Bob Roe", "Cy Diaz", "John Smith", "Mary Jones", "Dee Fox", "Eve Ray", "1 Main St", "12 Oak St",
+                     "Tulsa", "Pawnee", "111-1", "keep me", "HYPERLINK", "74101") if v in blob]
+check("record holds no cell values from the file", not leaks, leaks)
+check("record holds the DNC outcome as status text only", set(rec["dnc"]) == {"status", "detail"})
+
+# --- 10e idempotent ----------------------------------------------------------------------
+n_calls = len(fs.calls); n_log = len(runs.log)
+d2 = save(rep).get_json()
+check("saving a saved run again is a no-op", d2["storage_status"] == "saved" and len(fs.calls) == n_calls and len(runs.log) == n_log, d2)
+
+# --- 10f no review file --------------------------------------------------------------------
+reset_fakes()
+NOREV = "Owner Name,Mailing Address,City,State,Zip,APN,County\nZed Quill,3 Elm St,Tulsa,OK,74101,901-1,Pawnee\nAmy Vale,4 Elm St,Tulsa,OK,74101,902-2,Pawnee\n"
+up, rep = fresh(NOREV, "norev.csv")
+d = save(rep).get_json()
+check("run with no review rows: review is not_applicable and overall status is saved",
+      rep["has_review_file"] is False and d["storage_status"] == "saved" and d["files"]["review"]["status"] == "not_applicable", d)
+check("run with no review rows: only two objects stored", len(fs.objects) == 2)
+
+# --- 10g partial, then retry only the missing file ----------------------------------------
+reset_fakes()
+up, rep = fresh()
+rk = key_of(rep, "needs-review.csv")
+fs.put_error = lambda key: RuntimeError("SECRET-ENDPOINT-VALUE") if key == rk else None
+d = save(rep).get_json()
+check("one file fails: storage_status is partial", d["storage_status"] == "partial", d)
+check("per-file status: original and clean saved, review failed",
+      d["files"]["original"]["status"] == "saved" and d["files"]["clean"]["status"] == "saved" and d["files"]["review"]["status"] == "failed")
+check("failure detail names the error class only, never the message", "RuntimeError" in d["files"]["review"]["detail"] and "SECRET-ENDPOINT-VALUE" not in json.dumps(d))
+check("record shows partial", runs.rows[(rep["id"], rep["run"])]["storage_status"] == "partial")
+fs.put_error = lambda key: None
+before = len(fs.puts())
+d = save(rep).get_json()
+check("retry stores only the missing file", d["storage_status"] == "saved" and fs.puts()[before:] == [rk], (d, fs.puts()[before:]))
+check("saved files were not rewritten on retry", fs.puts().count(key_of(rep, "original.csv")) == 1 and fs.puts().count(key_of(rep, "cleaned.csv")) == 1)
+
+# --- 10h everything fails ---------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+fs.put_error = lambda key: ConnectionError("down")
+d = save(rep).get_json()
+check("every file fails: storage_status is failed, cleaning still completed", d["storage_status"] == "failed" and d["cleaning_status"] == "completed", d)
+check("failed run is recorded as failed", runs.rows[(rep["id"], rep["run"])]["storage_status"] == "failed")
+fs.put_error = lambda key: None
+check("a failed run can be saved later", save(rep).get_json()["storage_status"] == "saved")
+
+# --- 10i never overwrite -------------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+ok_key = key_of(rep, "original.csv")
+fs.objects[ok_key] = b"someone else's bytes"
+d = save(rep).get_json()
+check("existing key with different content is refused, not replaced",
+      d["files"]["original"]["status"] == "failed" and fs.objects[ok_key] == b"someone else's bytes" and d["storage_status"] == "partial", d)
+check("refusal says why", "different file already exists" in d["files"]["original"]["detail"])
+reset_fakes()
+up, rep = fresh()
+fs.objects[ok_key2 := key_of(rep, "original.csv")] = open(os.path.join(csvtools.UPLOAD_DIR, up["id"] + ".csv"), "rb").read()
+d = save(rep).get_json()
+check("existing key with the same checksum is accepted as saved", d["files"]["original"]["status"] == "saved" and "checksum matches" in d["files"]["original"]["detail"] and d["storage_status"] == "saved", d)
+check("the pre-existing object was left exactly as it was", fs.objects[ok_key2] == open(os.path.join(csvtools.UPLOAD_DIR, up["id"] + ".csv"), "rb").read() and len(fs.objects) == 3)
+check("the fake storage has no delete, and the save code never mentions one",
+      not hasattr(fs, "delete") and not any(w in inspect.getsource(f).lower() for f in (csvtools.save_run, csvtools._store_one) for w in ("delete", "remove(", "unlink")))
+reset_fakes()
+up, rep = fresh()
+fs.corrupt_get.add(key_of(rep, "cleaned.csv"))
+d = save(rep).get_json()
+check("read-back that does not match is not reported as saved", d["files"]["clean"]["status"] == "failed" and d["storage_status"] == "partial" and "read-back" in d["files"]["clean"]["detail"], d)
+
+# --- 10j database trouble ----------------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+runs.fail.add("create")
+d = save(rep).get_json()
+check("record cannot be created: nothing is stored", d["storage_status"] == "failed" and not fs.objects, d)
+reset_fakes()
+up, rep = fresh()
+runs.fail.add("get")
+d = save(rep).get_json()
+check("record store unreachable: nothing is stored", d["storage_status"] == "failed" and not fs.objects, d)
+reset_fakes()
+up, rep = fresh()
+runs.fail.add("update")
+d = save(rep).get_json()
+check("files stored but record update fails: status stays pending, honest message", d["storage_status"] == "pending" and len(fs.objects) == 3 and "record could not be updated" in d["message"], d)
+runs.fail.clear()
+n_objs = len(fs.objects)
+d = save(rep).get_json()
+check("retry after that completes the record without duplicating objects", d["storage_status"] == "saved" and len(fs.objects) == n_objs, d)
+
+# --- 10k expiry and bad input ------------------------------------------------------------------------------
+reset_fakes()
+up, rep = fresh()
+for p in (os.path.join(csvtools.UPLOAD_DIR, up["id"] + ".csv"), out_path(rep, "clean"), out_path(rep, "review"), os.path.join(csvtools.UPLOAD_DIR, "%s_%s.json" % (rep["id"], rep["run"]))):
+    os.remove(p)
+r = save(rep)
+check("expired run with no record: 404 and nothing written", r.status_code == 404 and not runs.rows and not fs.objects)
+reset_fakes()
+up, rep = fresh()
+fs.put_error = lambda key: RuntimeError("x") if key == key_of(rep, "needs-review.csv") else None
+save(rep)
+os.remove(out_path(rep, "review"))
+fs.put_error = lambda key: None
+d = save(rep).get_json()
+check("file expired before a retry: that file fails with a clear reason, saved ones stay saved",
+      d["files"]["review"]["status"] == "failed" and "expired" in d["files"]["review"]["detail"] and d["files"]["original"]["status"] == "saved", d)
+check("bad ids rejected", c10.post("/api/csv/save", json={"id": "../x", "run": "zz"}).status_code == 400
+      and c10.post("/api/csv/save", json={}).status_code == 400)
+check("unknown run: 404", c10.post("/api/csv/save", json={"id": "A" * 20, "run": "abcdef12"}).status_code == 404)
+check("save route is registered and POST only", c10.get("/api/csv/save").status_code == 405)
+
+# --- 10l the real db.py functions (SQL text and parameters; Postgres itself is NOT run here) ------------------
+spec = importlib.util.spec_from_file_location("db_real", "db.py")
+dbr = importlib.util.module_from_spec(spec); spec.loader.exec_module(dbr)
+class Cur:
+    def __init__(self, log, fail_on): self.log, self.fail_on, self.description, self._rows = log, fail_on, None, []
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, params=None):
+        self.log.append((sql, params))
+        if self.fail_on and self.fail_on in sql: raise RuntimeError("boom")
+        if sql.strip().upper().startswith("SELECT"):
+            self.description = [1]; self._rows = [{"upload_id": "u", "run_id": "r"}]
+    def fetchall(self): return self._rows
+class Conn:
+    def __init__(self, log, fail_on): self.log, self.fail_on = log, fail_on
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def cursor(self): return Cur(self.log, self.fail_on)
+sql_log, conns = [], []
+dbr._conn = lambda: (conns.append(1), Conn(sql_log, None))[1]
+dbr.run_record_get("u", "r")
+dbr.run_record_create("u", "r", "1", "f.csv", {"a": 1}, [{"role": "owner"}], {"status": "screened"}, {"original": {"status": "pending"}})
+dbr.run_record_set_storage("u", "r", "saved", {"original": {"status": "saved"}})
+stmts = [x[0].upper() for x in sql_log]
+check("run-record SQL: only SELECT, INSERT and UPDATE; never DELETE, TRUNCATE or DROP",
+      all(s.lstrip().split()[0] in ("SELECT", "INSERT", "UPDATE") for s in stmts) and not any(w in " ".join(stmts) for w in ("DELETE", "TRUNCATE", "DROP")))
+ins = [x for x in sql_log if x[0].lstrip().upper().startswith("INSERT")][0]
+check("insert never replaces an existing run (ON CONFLICT DO NOTHING) and passes JSON as parameters",
+      "ON CONFLICT (upload_id, run_id) DO NOTHING" in ins[0] and json.loads(ins[1][4]) == {"a": 1} and ins[1][0] == "u" and ins[1][1] == "r" and ins[1][3] == "f.csv")
+upd = [x for x in sql_log if x[0].lstrip().upper().startswith("UPDATE")][0]
+check("update touches only storage_status, files and updated_at",
+      upd[0].split("WHERE")[0].replace("\n", " ").split("SET")[1].replace(" ", "").lower() == "storage_status=%s,files=%s::jsonb,updated_at=now()")
+check("no cell data or ids are built into SQL text (parameters only)", "'u'" not in " ".join(x[0] for x in sql_log) and "f.csv" not in " ".join(x[0] for x in sql_log))
+sql_log.clear(); conns.clear()
+dbr.init_db()
+check("init_db applies the main schema and the run-record schema in separate connections", len(conns) == 2 and "csv_run_records" not in sql_log[0][0] and "csv_run_records" in sql_log[1][0])
+dbr._conn = lambda: Conn(sql_log, "csv_run_records")
+try:
+    dbr.init_db(); raised = False
+except Exception:
+    raised = True
+check("a failure in the run-record schema never stops init_db (the rest of the app still starts)", not raised)
+rs = dbr.RUN_RECORDS_SCHEMA
+check("schema text: table, unique run, delete/truncate guard, write-once fields, saved entries locked",
+      "CREATE TABLE IF NOT EXISTS csv_run_records" in rs and "UNIQUE (upload_id, run_id)" in rs
+      and "BEFORE UPDATE OR DELETE" in rs and "BEFORE TRUNCATE" in rs and "write-once" in rs and "saved file entry cannot be changed" in rs
+      and "cleaning_status = 'completed'" in rs and "'not_configured'" in rs and "DROP TABLE" not in rs.upper())
+reset_fakes()
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
