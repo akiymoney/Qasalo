@@ -262,6 +262,7 @@
     const card = document.createElement("div");
     card.className = "msg gm";
     card.style.background = bg;
+    card.style.color = "#14204a";   // dark text: these cards are light, the panel text is light
     card.style.border = "1px solid " + border;
     card.style.maxWidth = "92%";
     card.style.fontSize = "0.88rem";
