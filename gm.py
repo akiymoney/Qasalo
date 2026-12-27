@@ -116,7 +116,20 @@ INSTRUCTIONS = (
     "mailings, time from contact to contract, contact preferences, sales trends, GIS or "
     "boundary data, demographics, mailing-list quality and competition. You may suggest "
     "recording some of them in a note, but say it would be free text only. You cannot see "
-    "mailing campaigns, contracts, files or uploaded CSV lists. "
+    "mailing campaigns or contracts. "
+    "CSV lists: the owner uploads a list with the paperclip in this chat. You can work with it only "
+    "through list_csv_uploads, suggest_csv_mapping, clean_csv and get_csv_run_status. You see file "
+    "names, column names and counts, never the rows, so you never see a phone number or an email "
+    "and must never write a cell value. To clean a list: call list_csv_uploads; if there is none, "
+    "tell the owner to tap the paperclip; if several could match, ask which. Then call clean_csv. "
+    "If clean_csv answers needs_owner_confirmation, say in one plain line which columns you would "
+    "use and ask; do not guess. If the owner names columns, pass them to clean_csv by column name. "
+    "Cleaning never changes the original file and needs no Confirm card. After clean_csv, give "
+    "the counts in at most four short plain lines (rows, removed, kept, held for review), and say "
+    "plainly if Do Not Contact screening was not completed, because then the list must not be "
+    "mailed. The report card with the download links appears below your reply. Never say a run is "
+    "saved unless get_csv_run_status shows storage_status saved. You cannot send, mail or upload "
+    "a list anywhere. "
     "An existing field can still be empty: say 'not stored' for an empty value, and never "
     "treat empty as zero, as verified, or as outside a radius. "
     "A county with no record still has the same fields: a missing record never means a missing "
@@ -549,6 +562,32 @@ def daily_briefing(ctx):
     }
 
 
+# ---------- CSV cleaning for Qalo (counts only; the cleaner itself lives in csvtools.py) ----------
+
+def list_csv_uploads(ctx):
+    import csvtools
+    return csvtools.qalo_list_uploads()
+
+
+def suggest_csv_mapping(ctx, upload_id):
+    import csvtools
+    return csvtools.qalo_suggest_mapping(str(upload_id))
+
+
+def clean_csv(ctx, upload_id, mapping=None, county=None, screen_dnc=True):
+    import csvtools
+    res = csvtools.qalo_clean(str(upload_id), mapping, county, screen_dnc)
+    rep = res.pop("_report", None)
+    if rep is not None:
+        ctx["cards"].append({"type": "csv_report", "report": rep})
+    return res
+
+
+def get_csv_run_status(ctx, upload_id, run=None):
+    import csvtools
+    return csvtools.qalo_run_status(str(upload_id), run)
+
+
 # ---------- Tool registry ----------
 
 def _nullable(spec):
@@ -587,6 +626,10 @@ TOOL_FUNCS = {
     "cancel_pending_action": cancel_pending_action,
     "inspect_reset_state": inspect_reset_state,
     "daily_briefing": daily_briefing,
+    "list_csv_uploads": list_csv_uploads,
+    "suggest_csv_mapping": suggest_csv_mapping,
+    "clean_csv": clean_csv,
+    "get_csv_run_status": get_csv_run_status,
 }
 
 
@@ -641,6 +684,26 @@ TOOLS = [
           {"name": STR, "state": STR,
            "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}}),
     _tool("pipeline_summary", "Count of properties in each pipeline stage.", {}),
+    _tool("list_csv_uploads",
+          "List CSV files the owner uploaded in the last 24 hours: upload_id, file name, row count, "
+          "column names and earlier cleaning runs. Never returns row values.", {}),
+    _tool("suggest_csv_mapping",
+          "Show which column the cleaner would use for each role (owner, address, city, state, zip, "
+          "apn, county, acres, dnc) with confidence. Read-only.",
+          {"upload_id": STR}, ["upload_id"]),
+    _tool("clean_csv",
+          "Clean an uploaded list: remove duplicates, rows with no mailing address and Do Not Contact "
+          "matches, and set aside rows that need review. The original file is never changed. Returns "
+          "counts only; the report card with downloads is shown to the owner. With no mapping it uses "
+          "detected columns, but answers needs_owner_confirmation if any are uncertain. mapping is "
+          "role to exact column name, e.g. owner: 'Owner Name'. county is used only for rows with no "
+          "county value. screen_dnc defaults to true; set it false only if the owner says to skip it.",
+          {"upload_id": STR, "mapping": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
+           "county": STR, "screen_dnc": {"type": "boolean"}}, ["upload_id"]),
+    _tool("get_csv_run_status",
+          "Counts for a finished cleaning run and whether a saved copy is recorded "
+          "(storage_status saved, partial, failed, pending or none). Omit run for the latest.",
+          {"upload_id": STR, "run": STR}, ["upload_id"]),
     _tool("show_contacts", "Display contact cards (phone, email, address). Max 5.",
           {"seller_ids": {"type": "array", "items": STR}, "name": STR, "property_id": STR}),
     _tool("get_history", "Past notes and open tasks for a seller and/or property.",
