@@ -328,6 +328,37 @@ function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === 
   ok("save message is rendered as text, not HTML", xss.body.find(e => e.tag === "script").length === 0 && /<script>x<\/script>/.test(xss.body.textContent));
 
 
+  console.log("\nPart 4: Qalo cleans a list from chat (csv_report card)");
+  const CONTACT = { type: "contact", name: "Pat Example", phone: "555-0100", email: "p@example.com", mailing_address: "1 Test St", properties: [] };
+  async function chatFlow(cards, saveFn) {
+    const pg = boot({ fetch: async (url, opts) => {
+      if (url === "/api/chat") return { ok: true, status: 200, json: async () => ({ reply: "Cleaned county.csv: 11 rows, 3 removed, 8 kept.", cards }) };
+      if (url.startsWith("/api/csv/save")) return saveFn ? saveFn(url, opts) : { ok: true, status: 200, json: async () => SAVE_OK };
+      return defaultFetch(url);
+    } });
+    pg.input.value = "clean my list";
+    (pg.input.listeners.keydown || []).forEach(f => f({ key: "Enter" }));
+    await tick(); await tick(); await tick(); await tick();
+    return pg;
+  }
+  const qa = await chatFlow([{ type: "csv_report", report: REP }]);
+  const qt = qa.body.textContent;
+  ok("Qalo's reply text is shown", /Cleaned county\.csv: 11 rows/.test(qt));
+  ok("the same report card appears under the reply (counts, reconcile line)", /Cleaning report: county\.csv/.test(qt) && /Removed: 3/.test(qt) && /Kept: 8/.test(qt) && /Counts reconcile/.test(qt));
+  const qlinks = qa.body.find(e => e.tag === "a");
+  ok("download links are on the card", qlinks.length === 2 && qlinks[0].href === "/api/csv/download/abcdefghijklmnop/deadbeef/clean" && qlinks[1].href.endsWith("/review"));
+  ok("the chat request carried only the conversation", qa.calls.filter(c => c.url === "/api/chat").length === 1 && Object.keys(JSON.parse(qa.calls[0].opts.body)).join() === "messages");
+  ok("exactly one save request, started after the card, with ids only", qa.calls.filter(c => c.url === "/api/csv/save").length === 1
+    && JSON.stringify(Object.keys(JSON.parse(qa.calls.find(c => c.url === "/api/csv/save").opts.body)).sort()) === '["id","run"]');
+  ok("per-file save status shown on Qalo's card", /Original: saved/.test(qt) && /Cleaned: saved/.test(qt));
+  ok("the page did not run its own cleaning (Qalo did it on the server)", !qa.calls.some(c => c.url === "/api/csv/clean" || c.url === "/api/csv/upload"));
+  const qn = await chatFlow([{ type: "csv_report", report: REP }], respond(SAVE_NC));
+  ok("storage not set up: Qalo's card says so in plain words and keeps downloads", /Saving is not set up yet/.test(qn.body.textContent) && qn.body.find(e => e.tag === "a").length === 2);
+  const qc = await chatFlow([CONTACT]);
+  ok("contact cards still render as before", /Pat Example/.test(qc.body.textContent) && !qc.calls.some(c => c.url === "/api/csv/save"));
+  const q0 = await chatFlow([]);
+  ok("a reply with no cards makes no save request", /Cleaned county\.csv/.test(q0.body.textContent) && !q0.calls.some(c => c.url === "/api/csv/save"));
+
   console.log(fail ? "\n" + fail + " FAILED" : "\nAll chat.js smoke checks passed");
   process.exit(fail ? 1 : 0);
 })();

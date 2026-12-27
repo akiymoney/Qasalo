@@ -633,17 +633,10 @@ def sample():
     return _json({"headers": meta["headers"], "rows": rows})
 
 
-@bp.route("/api/csv/clean", methods=["POST"])
-def clean():
-    _sweep()
-    data = request.get_json(silent=True) or {}
-    fid = str(data.get("id") or "")
-    meta = _read_meta(fid)
-    if not meta:
-        return _fail("That upload was not found. It may have expired; upload it again.", 404)
-    raw_map = data.get("mapping") or {}
+def _mapping_to_idx(meta, raw_map):
+    """{role: column index or empty} -> {role: index or None}. Raises CsvError on a bad mapping."""
     if not isinstance(raw_map, dict):
-        return _fail("Invalid column mapping.")
+        raise CsvError("Invalid column mapping.")
     idx, used = {}, set()
     for role in ROLES:
         v = raw_map.get(role)
@@ -653,13 +646,28 @@ def clean():
         try:
             v = int(v)
         except (TypeError, ValueError):
-            return _fail("Invalid column mapping.")
+            raise CsvError("Invalid column mapping.")
         if v < 0 or v >= meta["ncols"]:
-            return _fail("Invalid column mapping.")
+            raise CsvError("Invalid column mapping.")
         if v in used:
-            return _fail("Each column can only be used for one role.")
+            raise CsvError("Each column can only be used for one role.")
         used.add(v)
         idx[role] = v
+    return idx
+
+
+@bp.route("/api/csv/clean", methods=["POST"])
+def clean():
+    _sweep()
+    data = request.get_json(silent=True) or {}
+    fid = str(data.get("id") or "")
+    meta = _read_meta(fid)
+    if not meta:
+        return _fail("That upload was not found. It may have expired; upload it again.", 404)
+    try:
+        idx = _mapping_to_idx(meta, data.get("mapping") or {})
+    except CsvError as exc:
+        return _fail(str(exc))
     county = _clean_cell(str(data.get("county") or ""))[:80]
     try:
         report = run_clean(fid, meta, idx, county, bool(data.get("dnc_neon", True)))
@@ -852,3 +860,168 @@ def save_run():
            "partial": "Some files were saved and some were not. Saving again will retry only the missing ones.",
            "failed": "Nothing could be saved. Your cleaned file is still available to download."}[overall]
     return _json(_save_reply(fid, run, overall, files, msg, rec.get("rules_version")))
+
+
+# ---------- for Qalo: the same cleaner, driven from chat (counts only, never row values) ----------
+# Qalo gets file names, column names and counts. He never gets a cell value, so he never sees a
+# phone number or an email. Cleaning changes nothing in the original, so it needs no Confirm card.
+
+QALO_MAX_UPLOADS = 10
+
+
+def _run_ids(fid):
+    out = []
+    try:
+        names = os.listdir(UPLOAD_DIR)
+    except OSError:
+        return out
+    for name in names:
+        if name.startswith(fid + "_") and name.endswith(".json"):
+            run = name[len(fid) + 1:-5]
+            if RUN_RE.match(run):
+                try:
+                    out.append((os.path.getmtime(_p(name)), run))
+                except OSError:
+                    pass
+    return [r for _t, r in sorted(out, reverse=True)]
+
+
+def _report_for_qalo(rep):
+    """The report minus nothing sensitive: counts, labels, column names and DNC status text."""
+    keep = ("id", "run", "filename", "total_rows", "blank_rows_skipped", "excluded", "retained",
+            "flagged_breakdown", "held_for_review", "review_rows", "has_review_file", "reconciles",
+            "dnc", "rules_not_run", "notes", "file_county")
+    out = {k: rep.get(k) for k in keep}
+    out["columns_used"] = [{"role": m["label"], "column": m["header"]} for m in rep.get("mapping", [])
+                           if m.get("header")]
+    return out
+
+
+def qalo_list_uploads():
+    _sweep()
+    items = []
+    try:
+        names = [n for n in os.listdir(UPLOAD_DIR) if n.endswith(".meta.json")]
+    except OSError:
+        names = []
+    for name in names:
+        fid = name[:-len(".meta.json")]
+        meta = _read_meta(fid)
+        if not meta:
+            continue
+        try:
+            mtime = os.path.getmtime(_p(name))
+        except OSError:
+            continue
+        age = max(0, int((time.time() - mtime) / 60))
+        runs = []
+        for run in _run_ids(fid)[:3]:
+            rep = _read_report(fid, run)
+            if rep:
+                runs.append({"run": run, "total_rows": rep.get("total_rows"),
+                             "kept": (rep.get("retained") or {}).get("total"),
+                             "review_rows": rep.get("review_rows")})
+        items.append((mtime, {"upload_id": fid, "filename": meta.get("filename"),
+                            "data_rows": meta.get("rows"), "column_count": meta.get("ncols"),
+                            "columns": meta.get("headers", [])[:60], "uploaded_minutes_ago": age,
+                            "cleaning_runs": runs}))
+    items.sort(key=lambda t: t[0], reverse=True)   # newest first, to the second
+    return {"uploads": [i for _a, i in items[:QALO_MAX_UPLOADS]],
+            "note": "Files are kept 24 hours. The owner uploads with the paperclip in this chat."
+                    if items else "No uploaded files. The owner taps the paperclip in this chat to upload a CSV."}
+
+
+def qalo_suggest_mapping(fid):
+    meta = _read_meta(fid)
+    if not meta:
+        return {"error": "That upload was not found. It may have expired; ask the owner to upload it again."}
+    det = detect_mapping(meta["headers"])
+    rows, confirm = [], []
+    for role in ROLES:
+        d = det[role]
+        col = meta["headers"][d["index"]] if d["index"] is not None else None
+        rows.append({"role": role, "label": LABELS[role], "column": col, "confidence": d["confidence"]})
+        if col is not None and d["confidence"] != "high":
+            confirm.append(role)
+    return {"upload_id": fid, "filename": meta.get("filename"), "mapping": rows,
+            "needs_owner_confirmation": confirm,
+            "note": "Roles with confidence 'low' are guesses. Ask the owner before using them."}
+
+
+def qalo_clean(fid, mapping=None, county=None, screen_dnc=True):
+    """Returns a counts-only result. A '_report' key (for the chat card) is added on success."""
+    _sweep()
+    meta = _read_meta(fid)
+    if not meta:
+        return {"error": "That upload was not found. It may have expired; ask the owner to upload it again."}
+    headers = meta["headers"]
+    if mapping:
+        if not isinstance(mapping, dict):
+            return {"error": "mapping must be an object of role to column name."}
+        raw = {}
+        folded = {}
+        for i, h in enumerate(headers):
+            folded.setdefault(_norm(h), []).append(i)
+        for role, name in mapping.items():
+            if role not in ROLES:
+                return {"error": "Unknown role '%s'. Roles: %s." % (str(role)[:30], ", ".join(ROLES))}
+            if name in (None, ""):
+                continue
+            hits = folded.get(_norm(str(name)), [])
+            if len(hits) != 1:
+                return {"error": "Column '%s' was %s." % (str(name)[:60], "not found" if not hits else "ambiguous (more than one column has that name)")}
+            raw[role] = hits[0]
+    else:
+        det = detect_mapping(headers)
+        low = [r for r in ROLES if det[r]["index"] is not None and det[r]["confidence"] != "high"]
+        if low:
+            return {"status": "needs_owner_confirmation", "uncertain_roles": low,
+                    "note": "Not cleaned yet. Tell the owner which columns you would use and ask, "
+                            "or pass an explicit mapping."}
+        raw = {r: det[r]["index"] for r in ROLES if det[r]["index"] is not None}
+    try:
+        idx = _mapping_to_idx(meta, raw)
+    except CsvError as exc:
+        return {"error": str(exc)}
+    county = _clean_cell(str(county or ""))[:80]
+    try:
+        rep = run_clean(fid, meta, idx, county, bool(screen_dnc))
+    except Exception:
+        return {"error": "The cleaning run failed and nothing was saved."}
+    out = _report_for_qalo(rep)
+    out["status"] = "cleaned"
+    out["note"] = ("The report card with download links is shown below your reply. The page saves "
+                   "the run automatically when storage is set up; do not say it is saved.")
+    out["_report"] = rep
+    return out
+
+
+def qalo_run_status(fid, run=None):
+    meta = _read_meta(fid)
+    if not meta:
+        return {"error": "That upload was not found. It may have expired."}
+    runs = _run_ids(fid)
+    run = run if run else (runs[0] if runs else None)
+    if not run or not RUN_RE.match(str(run)):
+        return {"error": "No cleaning run for that upload yet."}
+    rep = _read_report(fid, run)
+    if not rep:
+        return {"error": "That run was not found. It may have expired."}
+    out = {"report": _report_for_qalo(rep)}
+    if not db.enabled():
+        out["saved_copy"] = {"storage_status": "unknown", "detail": "The database is not connected."}
+        return out
+    try:
+        rec = db.run_record_get(fid, run)
+    except Exception:
+        out["saved_copy"] = {"storage_status": "unknown", "detail": "The run record store could not be read."}
+        return out
+    if not rec:
+        out["saved_copy"] = {"storage_status": "none",
+                             "detail": "No saved copy is recorded for this run. Saving is automatic once "
+                                       "storage is set up and the report has been shown."}
+    else:
+        out["saved_copy"] = {"storage_status": rec.get("storage_status"), "rules_version": rec.get("rules_version"),
+                             "files": {k: {"status": v.get("status"), "detail": v.get("detail", "")}
+                                       for k, v in (rec.get("files") or {}).items()}}
+    return out

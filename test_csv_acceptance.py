@@ -599,5 +599,184 @@ check("schema text: table, unique run, delete/truncate guard, write-once fields,
       and "cleaning_status = 'completed'" in rs and "'not_configured'" in rs and "DROP TABLE" not in rs.upper())
 reset_fakes()
 
+
+print("11. Qalo cleans lists from chat (counts only; same cleaner, same report, same checks)")
+import gm
+_real_dir = csvtools.UPLOAD_DIR
+csvtools.UPLOAD_DIR = tempfile.mkdtemp(prefix="qalo_t_")
+reset_fakes()
+fs.on = True
+
+def run_tool(name, args=None, ctx=None):
+    ctx = ctx if ctx is not None else {"cards": [], "pending": []}
+    return gm.run_tool(name, args or {}, ctx), ctx
+
+PRIVATE = ["555-0199", "secret.owner@example.com", "Ann Lee", "Bob Roe", "Cy Diaz", "John Smith", "Mary Jones",
+           "Dee Fox", "Eve Ray", "1 Main St", "12 Oak St", "Tulsa", "111-1", "keep me", "HYPERLINK"]
+QTEXT = BASE.replace("Owner Name,Mailing Address,City,State,Zip,APN,County,Acres,Site Address,Notes",
+                     "Owner Name,Mailing Address,City,State,Zip,APN,County,Acres,Site Address,Notes,Phone,Email")
+QTEXT = "\n".join((l + ",555-0199,secret.owner@example.com") if (l and not l.startswith("Owner Name") and l.count(",") >= 9) else l
+                  for l in QTEXT.split("\n"))
+
+check("four CSV tools are registered with Qalo", all(n in gm.TOOL_FUNCS for n in ("list_csv_uploads", "suggest_csv_mapping", "clean_csv", "get_csv_run_status")))
+check("there is no save tool: Qalo cannot write to storage or the run record himself",
+      not any("save" in n for n in gm.TOOL_FUNCS if "csv" in n))
+check("instructions no longer claim Qalo cannot see uploaded CSV lists, and say he never sees rows",
+      "uploaded CSV lists" not in gm.INSTRUCTIONS and "never the rows" in gm.INSTRUCTIONS and "paperclip" in gm.INSTRUCTIONS)
+check("instructions still format cleanly", "{today}" in gm.INSTRUCTIONS and len(gm.INSTRUCTIONS.format(today="x")) > 1000)
+
+res, _ = run_tool("list_csv_uploads")
+check("no uploads: tells Qalo to point the owner at the paperclip", res["uploads"] == [] and "paperclip" in res["note"], res)
+
+upA = upload(c10, QTEXT, "hays_list.csv").get_json()
+res, _ = run_tool("list_csv_uploads")
+u0 = res["uploads"][0]
+check("upload listed with name, row count and column names", u0["upload_id"] == upA["id"] and u0["filename"] == "hays_list.csv"
+      and u0["data_rows"] == upA["rows"] and "Owner Name" in u0["columns"] and "Phone" in u0["columns"], u0)
+check("list result holds no cell values", not [v for v in PRIVATE if v in json.dumps(res)], json.dumps(res)[:300])
+
+res, _ = run_tool("suggest_csv_mapping", {"upload_id": upA["id"]})
+maprows = {m["role"]: m for m in res["mapping"]}
+check("suggested mapping names a column and confidence per role", maprows["owner"]["column"] == "Owner Name" and maprows["owner"]["confidence"] == "high", maprows["owner"])
+check("roles with low confidence are listed for owner confirmation",
+      set(res["needs_owner_confirmation"]) == {m["role"] for m in res["mapping"] if m["column"] and m["confidence"] != "high"})
+check("suggest result holds no cell values", not [v for v in PRIVATE if v in json.dumps(res)])
+check("suggest on a missing or hostile id is a clean error, not a crash",
+      "error" in run_tool("suggest_csv_mapping", {"upload_id": "nope"})[0] and "error" in run_tool("suggest_csv_mapping", {"upload_id": "../../etc/passwd"})[0])
+
+# same cleaner, same answer as the page
+upB = upload(c10, QTEXT, "hays_list.csv").get_json()
+page_rep = clean(c10, upB).get_json()
+files_before = set(os.listdir(csvtools.UPLOAD_DIR))
+res, ctx = run_tool("clean_csv", {"upload_id": upA["id"]})
+if res.get("status") == "needs_owner_confirmation":
+    res, ctx = run_tool("clean_csv", {"upload_id": upA["id"], "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}})
+check("clean_csv runs and reports cleaned", res.get("status") == "cleaned" and res["reconciles"] is True, res)
+check("Qalo's run gives the same counts as the page's run on the same file",
+      all(res[k] == page_rep[k] for k in ("total_rows", "excluded", "retained", "held_for_review", "review_rows", "has_review_file")))
+check("counts only: no rows, phone numbers or emails in the tool result", not [v for v in PRIVATE if v in json.dumps(res)], [v for v in PRIVATE if v in json.dumps(res)])
+check("'_report' never reaches the model; it becomes a csv_report card", "_report" not in res and len(ctx["cards"]) == 1 and ctx["cards"][0]["type"] == "csv_report"
+      and ctx["cards"][0]["report"]["run"] == res["run"])
+card_rep = ctx["cards"][0]["report"]
+check("the card is the full page report (same shape the page already draws)", all(k in card_rep for k in ("total_rows", "excluded", "retained", "dnc", "mapping", "has_review_file", "run", "id")))
+check("cleaned and review files exist and download through the normal route",
+      c10.get("/api/csv/download/%s/%s/clean" % (card_rep["id"], card_rep["run"])).status_code == 200
+      and c10.get("/api/csv/download/%s/%s/review" % (card_rep["id"], card_rep["run"])).status_code == 200)
+check("original upload untouched by Qalo's run", open(os.path.join(csvtools.UPLOAD_DIR, upA["id"] + ".csv"), "rb").read() == QTEXT.encode("utf-8"))
+check("DNC screening ran by default", res["dnc"]["status"] == "screened" and res["excluded"]["dnc_neon"] > 0, res["dnc"])
+
+# uncertain columns are never guessed
+AMBIG = "Name,Address,Parcel,Notes\nAnn,1 St,1,x\nBob,2 St,2,y\n"
+upC = upload(c10, AMBIG, "ambig.csv").get_json()
+det = csvtools.detect_mapping(upC["headers"])
+low = [r for r in csvtools.ROLES if det[r]["index"] is not None and det[r]["confidence"] != "high"]
+n_json = len([f for f in os.listdir(csvtools.UPLOAD_DIR) if f.endswith(".json") and not f.endswith(".meta.json")])
+res, ctx = run_tool("clean_csv", {"upload_id": upC["id"]})
+if low:
+    check("uncertain columns: asks the owner instead of cleaning", res.get("status") == "needs_owner_confirmation" and res["uncertain_roles"] == low, res)
+    check("nothing was cleaned and no card or report was created",
+          not ctx["cards"] and len([f for f in os.listdir(csvtools.UPLOAD_DIR) if f.endswith(".json") and not f.endswith(".meta.json")]) == n_json)
+else:
+    check("(test file had no uncertain roles; adjust the headers)", False, det)
+
+# owner-named columns
+res, ctx = run_tool("clean_csv", {"upload_id": upC["id"], "mapping": {"owner": "name", "address": "ADDRESS", "apn": "Parcel"}})
+check("explicit mapping by column name (any case) is accepted", res.get("status") == "cleaned" and res["total_rows"] == 2, res)
+check("columns_used reports exactly what was used", {c["column"] for c in res["columns_used"]} == {"Name", "Address", "Parcel"}, res.get("columns_used"))
+check("unknown role rejected", "Unknown role" in run_tool("clean_csv", {"upload_id": upC["id"], "mapping": {"phone": "Name"}})[0].get("error", ""))
+check("unknown column rejected without echoing data", "not found" in run_tool("clean_csv", {"upload_id": upC["id"], "mapping": {"owner": "Nope"}})[0].get("error", ""))
+DUPH = "Name,Name,Address\nA,B,1 St\n"
+upD = upload(c10, DUPH, "duph.csv").get_json()
+check("two columns with the same name: ambiguous, refused", "ambiguous" in run_tool("clean_csv", {"upload_id": upD["id"], "mapping": {"owner": "Name"}})[0].get("error", ""))
+check("one column for two roles refused (same rule as the page)", "only be used for one role" in run_tool("clean_csv", {"upload_id": upC["id"], "mapping": {"owner": "Name", "address": "Name"}})[0].get("error", ""))
+check("expired or unknown upload: clean error", "not found" in run_tool("clean_csv", {"upload_id": "x" * 22})[0].get("error", ""))
+
+# DNC options and fail-safe
+res, _ = run_tool("clean_csv", {"upload_id": upA["id"], "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}, "screen_dnc": False})
+check("screen_dnc false is honoured and reported as off", res["dnc"]["status"] == "off" and res["excluded"]["dnc_neon"] == 0, res["dnc"])
+db_state["mode"] = "down"
+res, _ = run_tool("clean_csv", {"upload_id": upA["id"], "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}})
+check("database down: DNC reported NOT completed, never as screened", res["dnc"]["status"] == "not_completed", res["dnc"])
+check("not-screened run still downloads with the NOT-SCREENED suffix",
+      "_DNC-NOT-SCREENED" in c10.get("/api/csv/download/%s/%s/clean" % (res["id"], res["run"])).headers.get("Content-Disposition", ""))
+db_state["mode"] = "ok"
+
+# cleaning stays independent of saving
+sys.modules["storage"] = Trap("storage")
+hits.clear()
+saved_fns = (db.run_record_get, db.run_record_create, db.run_record_set_storage)
+db.run_record_create = db.run_record_set_storage = trap
+res, _ = run_tool("clean_csv", {"upload_id": upA["id"], "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}})
+db.run_record_get, db.run_record_create, db.run_record_set_storage = saved_fns
+sys.modules["storage"] = fs
+check("Qalo's clean never touches storage or writes a run record", res.get("status") == "cleaned" and not hits)
+
+# status tool + automatic save by the page
+res, ctx = run_tool("clean_csv", {"upload_id": upA["id"], "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}})
+rep_q = ctx["cards"][0]["report"]
+st, _ = run_tool("get_csv_run_status", {"upload_id": rep_q["id"], "run": rep_q["run"]})
+check("before the page saves: status says no saved copy, and Qalo is told not to claim one", st["saved_copy"]["storage_status"] == "none", st)
+check("Qalo is told in the clean result not to say it is saved", "do not say it is saved" in res["note"])
+sv = save(rep_q).get_json()
+st, _ = run_tool("get_csv_run_status", {"upload_id": rep_q["id"], "run": rep_q["run"]})
+check("after the page saves: status shows saved with per-file results", sv["storage_status"] == "saved" and st["saved_copy"]["storage_status"] == "saved"
+      and st["saved_copy"]["files"]["clean"]["status"] == "saved", st)
+st, _ = run_tool("get_csv_run_status", {"upload_id": rep_q["id"]})
+check("run defaults to the latest for that upload", st["report"]["run"] in csvtools._run_ids(rep_q["id"]) and "saved_copy" in st)
+db_state["mode"] = "off"
+st, _ = run_tool("get_csv_run_status", {"upload_id": rep_q["id"], "run": rep_q["run"]})
+check("database off: status is 'unknown', never 'saved'", st["saved_copy"]["storage_status"] == "unknown", st)
+db_state["mode"] = "ok"
+check("status on unknown run or id is a clean error", "error" in run_tool("get_csv_run_status", {"upload_id": rep_q["id"], "run": "zzzzzzzz"})[0]
+      and "error" in run_tool("get_csv_run_status", {"upload_id": "../x"})[0])
+check("status result holds no cell values", not [v for v in PRIVATE if v in json.dumps(st)])
+
+# list is capped
+for i in range(12):
+    upload(c10, "Owner Name,Mailing Address\nZ%d,%d X St\n" % (i, i), "bulk%d.csv" % i)
+res, _ = run_tool("list_csv_uploads")
+check("list shows at most 10 uploads", len(res["uploads"]) == 10)
+check("newest upload is listed first (to the second, not just the minute)", res["uploads"][0]["filename"] == "bulk11.csv" and res["uploads"][1]["filename"] == "bulk10.csv", [u["filename"] for u in res["uploads"][:3]])
+
+# the whole chat loop with a scripted model: nothing private ever reaches it
+class FakeResp:
+    status_code = 200
+    def __init__(self, msg): self._m = msg; self.text = ""
+    def json(self): return {"choices": [{"message": self._m}]}
+sent_to_model = []
+def scripted_model(url, headers=None, json=None, timeout=None):
+    import json as _j
+    sent_to_model.append(_j_dumps(json["messages"]))
+    msgs = json["messages"]
+    tool_msgs = [m for m in msgs if m["role"] == "tool"]
+    def call(i, name, args): return {"id": "c%d" % i, "type": "function", "function": {"name": name, "arguments": _j.dumps(args)}}
+    n = len(tool_msgs)
+    if n == 0: return FakeResp({"content": "", "tool_calls": [call(1, "list_csv_uploads", {})]})
+    if n == 1:
+        uid = _j.loads(tool_msgs[0]["content"])["uploads"][0]["upload_id"]
+        return FakeResp({"content": "", "tool_calls": [call(2, "clean_csv", {"upload_id": uid, "mapping": {r["role"]: r["column"] for r in maprows.values() if r["column"]}})]})
+    return FakeResp({"content": "Cleaned the list. See the report below.", "tool_calls": None})
+import json as _jmod
+_j_dumps = _jmod.dumps
+real_post, gm.requests.post = gm.requests.post, scripted_model
+real_key, gm.API_KEY = gm.API_KEY, "test-key"
+sent_to_model.clear()
+for f in list(os.listdir(csvtools.UPLOAD_DIR)):
+    if f.startswith("bulk"): pass
+upZ = upload(c10, QTEXT, "chat_run.csv").get_json()
+r = c10.post("/api/chat", json={"messages": [{"role": "user", "content": "clean my list"}]})
+body = r.get_json()
+gm.requests.post, gm.API_KEY = real_post, real_key
+check("/api/chat with the scripted model: reply and a csv_report card come back",
+      r.status_code == 200 and body["reply"].startswith("Cleaned") and [c["type"] for c in body["cards"]] == ["csv_report"], body)
+leaked = [v for v in PRIVATE if any(v in m for m in sent_to_model)]
+check("nothing the model was sent contains a phone number, email, name or address", not leaked, leaked)
+check("the chat response carries only counts and labels, not cell values", not [v for v in PRIVATE if v in _jmod.dumps(body)])
+check("the card in the chat response is for the newest upload", body["cards"][0]["report"]["id"] == upZ["id"])
+check("chat route is still login-guarded", client(False).post("/api/chat", json={"messages": []}).status_code == 401)
+
+csvtools.UPLOAD_DIR = _real_dir
+reset_fakes()
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)

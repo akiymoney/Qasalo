@@ -698,6 +698,7 @@
     history.push({ role: "assistant", content: reply });
     cards.forEach(function (c) {
       if (c.type === "confirm") addConfirm(c);
+      else if (c.type === "csv_report") addReport(c.report);
       else addContact(c);
     });
     // A new Confirm card changes the "awaiting confirmation" count on the Contracts tile.
