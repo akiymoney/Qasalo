@@ -402,8 +402,11 @@
 
   function fmt(n) { return Number(n).toLocaleString(); }
 
+  const uploadCards = {};   // upload id -> its mapping card, so Qalo's clean can retire it
+
   function addUploadCard(up) {
     const card = cardShell("#eef6ff", "rgba(59,111,224,0.35)");
+    uploadCards[up.id] = card;
     card.appendChild(el("div", "font-weight:700;margin-bottom:4px;", "File ready: " + up.filename));
     card.appendChild(el("div", "margin:3px 0;",
       fmt(up.rows) + " rows, " + up.headers.length + " columns, " + up.size_kb + " KB, " +
@@ -704,7 +707,12 @@
     });
     // A new Confirm card changes the "awaiting confirmation" count on the Contracts tile.
     if (cards.some(function (c) { return c.type === "confirm"; })) refreshTiles();
-    body.scrollTop = body.scrollHeight;
+    // Qalo cleaned a list: the old mapping panel for that file is done (tapping it would run it twice),
+    // and the chat shows Qalo's reply first, not the bottom of the tall report card.
+    const cleaned = cards.filter(function (c) { return c.type === "csv_report"; });
+    cleaned.forEach(function (c) { const u = uploadCards[c.report.id]; if (u) u.style.display = "none"; });
+    if (cleaned.length && pending.scrollIntoView) pending.scrollIntoView({ block: "start" });
+    else body.scrollTop = body.scrollHeight;
     busy = false;
   }
 
