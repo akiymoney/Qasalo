@@ -7,6 +7,7 @@ class El {
   get textContent() { return this._text + this.children.map(c => c.textContent).join(""); }
   appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
   insertBefore(c, ref) { c.parentNode = this; const i = this.children.indexOf(ref); this.children.splice(i < 0 ? 0 : i, 0, c); return c; }
+  scrollIntoView(o) { this.scrolledTo = o; }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); }
   addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
   setAttribute(k, v) { this.attrs[k] = v; }
@@ -360,6 +361,33 @@ function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === 
   ok("contact cards still render as before", /Pat Example/.test(qc.body.textContent) && !qc.calls.some(c => c.url === "/api/csv/save"));
   const q0 = await chatFlow([]);
   ok("a reply with no cards makes no save request", /Cleaned county\.csv/.test(q0.body.textContent) && !q0.calls.some(c => c.url === "/api/csv/save"));
+
+  console.log("\nPart 5: Qalo cleans a file that is on the page (mapping panel and scroll)");
+  async function uploadThenChat(cards) {
+    const pg = boot({ fetch: async (url, opts) => {
+      if (url === "/api/chat") return { ok: true, status: 200, json: async () => ({ reply: "Cleaned county.csv: 11 rows, 3 removed, 8 kept.", cards }) };
+      return defaultFetch(url);
+    } });
+    pg.fileInput.files = [{ name: "county.csv", size: 1000 }];
+    (pg.fileInput.listeners.change || []).forEach(f => f());
+    await tick();
+    pg.input.value = "clean this list";
+    (pg.input.listeners.keydown || []).forEach(f => f({ key: "Enter" }));
+    await tick(); await tick(); await tick(); await tick();
+    return pg;
+  }
+  const upCard = pg => pg.body.find(e => e.className === "msg gm" && /File ready/.test(e.textContent))[0];
+  const u1 = await uploadThenChat([{ type: "csv_report", report: REP }]);
+  ok("mapping panel is visible after the upload, before Qalo cleans", !!upCard(u1));
+  ok("once Qalo cleans that file, its mapping panel is hidden", upCard(u1).style.display === "none");
+  const reply1 = u1.body.find(e => e.className === "msg gm" && /^Cleaned county\.csv/.test(e._text))[0];
+  ok("chat scrolls to the start of Qalo's reply, not the bottom of the report", reply1 && reply1.scrolledTo && reply1.scrolledTo.block === "start");
+  ok("the report card is still shown", /Cleaning report: county\.csv/.test(u1.body.textContent));
+  const u2 = await uploadThenChat([]);
+  ok("a reply with no csv_report leaves the mapping panel alone", upCard(u2).style.display !== "none");
+  const OTHER = Object.assign({}, REP, { id: "zzzzzzzzzzzzzzzz" });
+  const u3 = await uploadThenChat([{ type: "csv_report", report: OTHER }]);
+  ok("a report for a different file does not hide this file's panel", upCard(u3).style.display !== "none");
 
   console.log(fail ? "\n" + fail + " FAILED" : "\nAll chat.js smoke checks passed");
   process.exit(fail ? 1 : 0);
