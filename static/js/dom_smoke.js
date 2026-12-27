@@ -352,6 +352,8 @@ function inOrder(list, expected) { let i = 0; for (const n of list) { if (n === 
     && JSON.stringify(Object.keys(JSON.parse(qa.calls.find(c => c.url === "/api/csv/save").opts.body)).sort()) === '["id","run"]');
   ok("per-file save status shown on Qalo's card", /Original: saved/.test(qt) && /Cleaned: saved/.test(qt));
   ok("the page did not run its own cleaning (Qalo did it on the server)", !qa.calls.some(c => c.url === "/api/csv/clean" || c.url === "/api/csv/upload"));
+  const lightCards = qa.body.find(e => e.className === "msg gm" && /#fff/i.test(e.style.background || ""));
+  ok("light cards set dark text, so the report is readable on the light card", lightCards.length >= 1 && lightCards.every(e => /^#14204a$/i.test(e.style.color || "")));
   const qn = await chatFlow([{ type: "csv_report", report: REP }], respond(SAVE_NC));
   ok("storage not set up: Qalo's card says so in plain words and keeps downloads", /Saving is not set up yet/.test(qn.body.textContent) && qn.body.find(e => e.tag === "a").length === 2);
   const qc = await chatFlow([CONTACT]);
