@@ -782,5 +782,12 @@ check("chat route is still login-guarded", client(False).post("/api/chat", json=
 csvtools.UPLOAD_DIR = _real_dir
 reset_fakes()
 
+print("12. Temporary upload diagnostics are removed")
+_app_src = open(appmod.__file__, encoding="utf-8").read()
+check("/api/diag no longer exists (logged in: not found)", c10.post("/api/diag", data="{}", content_type="application/json").status_code == 404)
+check("/api/diag gives a logged-out caller nothing either", client(False).post("/api/diag", data="{}", content_type="application/json").status_code in (401, 404))
+check("no diagnostics route, logger or event list is left in app.py", "diag" not in _app_src.lower() and not any("diag" in str(r) for r in appmod.app.url_map.iter_rules()))
+check("the page is still served and the login guard still protects /api/*", client(False).get("/api/dashboard").status_code == 401)
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
