@@ -623,6 +623,10 @@ check("there is no save tool: Qalo cannot write to storage or the run record him
       not any("save" in n for n in gm.TOOL_FUNCS if "csv" in n))
 check("instructions no longer claim Qalo cannot see uploaded CSV lists, and say he never sees rows",
       "uploaded CSV lists" not in gm.INSTRUCTIONS and "never the rows" in gm.INSTRUCTIONS and "paperclip" in gm.INSTRUCTIONS)
+check("instructions: clean the newest upload without asking, say which file; ask only for a named file that matches several or an old upload",
+      "clean the newest upload without asking" in gm.INSTRUCTIONS and "over an hour old" in gm.INSTRUCTIONS and "if several could match" not in gm.INSTRUCTIONS)
+check("instructions: review rows are already counted in removed", "already counted in removed" in gm.INSTRUCTIONS)
+check("list tool says newest first", "newest first" in [t for t in gm.TOOLS if t["function"]["name"] == "list_csv_uploads"][0]["function"]["description"])
 check("instructions still format cleanly", "{today}" in gm.INSTRUCTIONS and len(gm.INSTRUCTIONS.format(today="x")) > 1000)
 
 res, _ = run_tool("list_csv_uploads")
