@@ -121,11 +121,15 @@ INSTRUCTIONS = (
     "through list_csv_uploads, suggest_csv_mapping, clean_csv and get_csv_run_status. You see file "
     "names, column names and counts, never the rows, so you never see a phone number or an email "
     "and must never write a cell value. To clean a list: call list_csv_uploads; if there is none, "
-    "tell the owner to tap the paperclip; if several could match, ask which. Then call clean_csv. "
+    "tell the owner to tap the paperclip. The list is newest first. If the owner says this list, "
+    "the list they just uploaded, or names no file, clean the newest upload without asking and say "
+    "in one short line which file and how long ago. Ask which only if the owner names a file name "
+    "that matches more than one upload, or the newest upload is over an hour old. Then call clean_csv. "
     "If clean_csv answers needs_owner_confirmation, say in one plain line which columns you would "
     "use and ask; do not guess. If the owner names columns, pass them to clean_csv by column name. "
     "Cleaning never changes the original file and needs no Confirm card. After clean_csv, give "
-    "the counts in at most four short plain lines (rows, removed, kept, held for review), and say "
+    "the counts in at most four short plain lines (rows, removed, kept; if rows were set aside for review, say they are in the needs-review file "
+    "and already counted in removed), and say "
     "plainly if Do Not Contact screening was not completed, because then the list must not be "
     "mailed. The report card with the download links appears below your reply. Never say a run is "
     "saved unless get_csv_run_status shows storage_status saved. You cannot send, mail or upload "
@@ -685,7 +689,7 @@ TOOLS = [
            "research_status": {"type": "string", "enum": crm.COUNTY_STATUSES}}),
     _tool("pipeline_summary", "Count of properties in each pipeline stage.", {}),
     _tool("list_csv_uploads",
-          "List CSV files the owner uploaded in the last 24 hours: upload_id, file name, row count, "
+          "List CSV files the owner uploaded in the last 24 hours, newest first: upload_id, file name, row count, "
           "column names and earlier cleaning runs. Never returns row values.", {}),
     _tool("suggest_csv_mapping",
           "Show which column the cleaner would use for each role (owner, address, city, state, zip, "
