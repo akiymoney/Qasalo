@@ -14,17 +14,9 @@ def _clean_env(val):
     return (val or "").replace("\u200b", "").replace("\ufeff", "").strip()
 
 
-API_KEY = _clean_env(os.environ.get("LLM_API_KEY") or os.environ.get("GROQ_API_KEY"))
-MODEL = _clean_env(
-    os.environ.get("LLM_MODEL")
-    or os.environ.get("GROQ_MODEL")
-    or "openai/gpt-oss-120b"
-)
-BASE_URL = _clean_env(
-    os.environ.get("LLM_BASE_URL")
-    or os.environ.get("GROQ_BASE_URL")
-    or "https://api.groq.com/openai/v1"
-).rstrip("/")
+API_KEY = _clean_env(os.environ.get("OPENAI_API_KEY"))
+MODEL = _clean_env(os.environ.get("OPENAI_MODEL")) or "gpt-6-luna"
+CHAT_URL = "https://api.openai.com/v1/chat/completions"
 DAILY_LIMIT = int(os.environ.get("GM_DAILY_LIMIT", "300"))
 _usage = {"day": None, "count": 0}
 
@@ -826,7 +818,7 @@ def _prepared_reply(pending):
 def answer(history):
     """Returns (reply_text, cards)."""
     if not API_KEY:
-        return "Qalo isn't connected yet: LLM_API_KEY (or GROQ_API_KEY) is missing in Render.", []
+        return "Qalo isn't connected yet: OPENAI_API_KEY is missing in Render.", []
 
     now = datetime.date.today()
     day = now.isoformat()
@@ -847,16 +839,12 @@ def answer(history):
             "tools": TOOLS,
             "tool_choice": "auto",
             "max_completion_tokens": 700,
-            "temperature": 0.1,
         }
-        if "gpt-oss" in MODEL:
-            payload["reasoning_effort"] = "low"
-        elif "gpt-6" in MODEL:
+        if "gpt-6" in MODEL:
             payload["reasoning_effort"] = "none"
-        url = BASE_URL + "/chat/completions"
         try:
             r = requests.post(
-                url,
+                CHAT_URL,
                 headers={"Authorization": "Bearer " + API_KEY},
                 json=payload,
                 timeout=40,
@@ -864,14 +852,11 @@ def answer(history):
         except requests.RequestException:
             return "I couldn't reach the AI service. Try again in a moment.", []
         if r.status_code == 429:
-            return "The free AI limit was reached. Wait a minute and try again.", []
+            return "OpenAI asked me to slow down, or the account is out of credit. Wait a minute and try again.", []
         if r.status_code != 200:
-            print(
-                "GM_LLM_ERR status=%d model=%s url=%s body=%s"
-                % (r.status_code, MODEL, url, (r.text or "")[:300]),
-                flush=True,
-            )
-            return "The AI service returned an error (%d): %s" % (r.status_code, r.text[:200]), []
+            # status only: an error body can echo part of the key
+            print("GM_LLM_ERR status=%d model=%s" % (r.status_code, MODEL), flush=True)
+            return "OpenAI returned an error (%d). Check the key and the model name in Render." % r.status_code, []
 
         msg = r.json()["choices"][0]["message"]
         calls = msg.get("tool_calls")
