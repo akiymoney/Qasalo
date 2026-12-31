@@ -789,5 +789,53 @@ check("/api/diag gives a logged-out caller nothing either", client(False).post("
 check("no diagnostics route, logger or event list is left in app.py", "diag" not in _app_src.lower() and not any("diag" in str(r) for r in appmod.app.url_map.iter_rules()))
 check("the page is still served and the login guard still protects /api/*", client(False).get("/api/dashboard").status_code == 401)
 
+print("13. Qalo talks only to OpenAI (key, model, endpoint, error handling)")
+_gm_src = open(gm.__file__, encoding="utf-8").read()
+check("no Groq or LLM_* setting is left in gm.py", not any(w in _gm_src for w in ("GROQ", "groq", "LLM_API", "LLM_MODEL", "LLM_BASE", "BASE_URL", "gpt-oss", "temperature")))
+check("the default model is gpt-6-luna and the endpoint is OpenAI's chat endpoint", gm.MODEL == "gpt-6-luna" and gm.CHAT_URL == "https://api.openai.com/v1/chat/completions", (gm.MODEL, gm.CHAT_URL))
+def _load_gm_with(env):
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        spec = importlib.util.spec_from_file_location("gm_env_probe", gm.__file__)
+        m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
+    finally:
+        for k, v in saved.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+_probe = _load_gm_with({"OPENAI_API_KEY": "  sk-test\u200b ", "OPENAI_MODEL": "gpt-6-test", "GROQ_API_KEY": "old", "LLM_API_KEY": "old"})
+check("the key comes from OPENAI_API_KEY only, cleaned; OPENAI_MODEL overrides the model", _probe.API_KEY == "sk-test" and _probe.MODEL == "gpt-6-test", (_probe.API_KEY, _probe.MODEL))
+_probe2 = _load_gm_with({"GROQ_API_KEY": "old", "LLM_API_KEY": "old"})
+check("old GROQ_API_KEY / LLM_API_KEY are ignored: Qalo reports the key missing", _probe2.API_KEY == "" and "OPENAI_API_KEY" in _probe2.answer([{"role": "user", "content": "hi"}])[0])
+
+seen = {}
+class Resp:
+    def __init__(self, code, text="", msg=None): self.status_code, self.text, self._m = code, text, msg
+    def json(self): return {"choices": [{"message": self._m or {"content": "ok", "tool_calls": None}}]}
+def probe_post(url, headers=None, json=None, timeout=None):
+    seen.update(url=url, headers=headers, payload=json); return seen["resp"]
+real_post, gm.requests.post = gm.requests.post, probe_post
+real_key, gm.API_KEY = gm.API_KEY, "sk-test-key"
+seen["resp"] = Resp(200)
+out, _ = gm.answer([{"role": "user", "content": "hello"}])
+check("the request goes to OpenAI with the bearer key and the model", seen["url"] == gm.CHAT_URL and seen["headers"] == {"Authorization": "Bearer sk-test-key"} and seen["payload"]["model"] == "gpt-6-luna" and out == "ok", (seen["url"], out))
+check("gpt-6 gets reasoning_effort none; no temperature is sent; tools and token cap unchanged", seen["payload"].get("reasoning_effort") == "none" and "temperature" not in seen["payload"] and seen["payload"]["max_completion_tokens"] == 700 and seen["payload"]["tools"] == gm.TOOLS)
+gm._usage["count"] = 0
+seen["resp"] = Resp(429, '{"error":"quota"}')
+out429, _ = gm.answer([{"role": "user", "content": "hello"}])
+check("429 tells him to wait or check credit (no Groq wording)", "OpenAI" in out429 and "free" not in out429.lower(), out429)
+gm._usage["count"] = 0
+seen["resp"] = Resp(401, '{"error":{"message":"Incorrect API key provided: sk-test-key"}}')
+out401, _ = gm.answer([{"role": "user", "content": "hello"}])
+check("an error body, which can echo part of the key, is never shown in chat", "sk-" not in out401 and "401" in out401, out401)
+import io as _io, contextlib as _ctx
+gm._usage["count"] = 0
+_buf = _io.StringIO()
+with _ctx.redirect_stdout(_buf):
+    gm.answer([{"role": "user", "content": "hello"}])
+check("the log line has status and model only, never the error body", "status=401" in _buf.getvalue() and "sk-" not in _buf.getvalue() and "Incorrect" not in _buf.getvalue(), _buf.getvalue())
+gm.requests.post, gm.API_KEY = real_post, real_key
+gm._usage["count"] = 0
+
 print("\n%d passed, %d failed" % (passed, failed))
 sys.exit(1 if failed else 0)
