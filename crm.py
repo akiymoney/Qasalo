@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request
 from psycopg.types.json import Jsonb
 
 import db
+import records
 
 bp = Blueprint("crm", __name__)
 
@@ -37,6 +38,8 @@ _LATEST_RESET_AUDIT_SQL = (
 )
 COUNTY_STATUSES = ["Candidate", "Researching", "Approved", "Rejected"]
 COUNTY_FIELDS = {"research_status", "distance_miles", "acreage_min", "acreage_max", "notes"}
+records.ENUMS.update({("properties", "status"): STAGES, ("counties", "research_status"): COUNTY_STATUSES,
+                      ("activity", "kind"): KINDS})
 
 PHONE_RE = re.compile(r"^[0-9+().\-\s]{7,25}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -364,6 +367,9 @@ BUILDERS = {
 }
 
 
+WRITE_KINDS = tuple(BUILDERS) + tuple(records.BUILDERS)
+
+
 def prepare(ctx, kind, **kw):
     """Called by Qalo's tools. Validates and queues; never writes."""
     if not db.enabled():
@@ -371,17 +377,27 @@ def prepare(ctx, kind, **kw):
     if any(p["action"].get("type") == "reset_crm" for p in ctx["pending"]):
         return {"error": "A CRM reset is waiting for the owner. Confirm or cancel it first."}
     try:
-        action, summary = BUILDERS[kind](**kw)
+        if kind in records.BUILDERS:
+            built = records.BUILDERS[kind](ctx, **kw)
+        else:
+            built = BUILDERS[kind](**kw)
     except ValueError as exc:
         return {"error": str(exc)}
     except TypeError:
         return {"error": "Invalid arguments for " + kind + "."}
-    ctx["pending"].append({"action": action, "summary": summary})
-    return {"status": "awaiting_owner_confirmation", "will_do": summary}
+    item = {"action": built[0], "summary": built[1]}
+    if len(built) > 2:
+        item["detail"] = built[2]
+    ctx["pending"].append(item)
+    return {"status": "awaiting_owner_confirmation", "will_do": item["summary"]}
 
 
 def _is_reset(action):
     return isinstance(action, dict) and action.get("type") == "reset_crm"
+
+
+def _is_delete(action):
+    return isinstance(action, dict) and action.get("type") == "delete_records"
 
 
 def prepare_reset(ctx):
@@ -429,6 +445,10 @@ def store_pending(pending):
     if any(_is_reset(p["action"]) for p in pending):
         card["destructive"] = True
         card["phrase"] = RESET_PHRASE  # shown so the owner can type it; the server holds the real check
+    elif any(_is_delete(p["action"]) for p in pending):
+        card["destructive"] = True
+        card["title"] = "Please confirm delete"
+        card["phrase"] = records.DELETE_PHRASE
     return card
 
 
@@ -487,7 +507,7 @@ def inspect_pending_batches(limit=25):
             items.append({
                 "index": idx,
                 "action_type": atype,
-                "summary": str(entry.get("summary") or ""),
+                "summary": records.mask(str(entry.get("summary") or "")),
             })
 
         raw_status = str(r.get("status") or "")
@@ -702,7 +722,7 @@ def _execute(cur, batch, a, summary):
         cur.execute("UPDATE tasks SET done = TRUE WHERE id = %s", (a["task_id"],))
         _audit(cur, batch, t, "tasks", a["task_id"], dict(old), {"done": True}, summary)
 
-    else:
+    elif not records.execute(cur, batch, a, summary, _audit):
         raise ValueError("Unknown action.")
 
 
@@ -726,6 +746,12 @@ def confirm():
             return jsonify({"message": "A reset must be confirmed on its own. Nothing was changed."}), 400
         if str(data.get("typed") or "").strip() != RESET_PHRASE:
             return jsonify({"message": "Type the confirmation phrase exactly to confirm the reset. "
+                                       "Nothing was changed."}), 400
+    if pre and any(_is_delete(i.get("action")) for i in pre[0]["actions"]):
+        if not all(_is_delete(i.get("action")) for i in pre[0]["actions"]):
+            return jsonify({"message": "A delete must be confirmed on its own. Nothing was changed."}), 400
+        if str(data.get("typed") or "").strip() != records.DELETE_PHRASE:
+            return jsonify({"message": "Type the confirmation phrase exactly to confirm the delete. "
                                        "Nothing was changed."}), 400
     rows = db.query(
         "UPDATE pending_actions SET status = 'confirmed' WHERE id = %s AND status = 'pending' "
