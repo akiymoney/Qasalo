@@ -11,6 +11,7 @@ import gm
 import crm
 import csvtools
 import passkeys
+import intake
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
@@ -40,7 +41,7 @@ app.config.update(
 )
 
 OPEN_PATHS = {"/login", "/health", "/api/passkey/open/start", "/api/passkey/open",
-              "/api/passkey/enroll/start", "/api/passkey/enroll"}
+              "/api/passkey/enroll/start", "/api/passkey/enroll", "/api/intake"}
 
 DASH_TTL = 15  # seconds: shared cache so many refreshes never hammer Neon
 _dash = {"at": 0.0, "data": None}
@@ -145,6 +146,7 @@ def logout():
 
 app.register_blueprint(crm.bp)
 csvtools.init_app(app)  # CSV upload, cleaning and download routes
+intake.init_app(app, client_ip)  # the website's seller form posts here; the only public write route
 
 
 @app.route("/")
