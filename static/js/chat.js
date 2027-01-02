@@ -107,7 +107,7 @@
     const card = cardShell(c.destructive ? "#fdeceb" : "#fff8e6",
                            c.destructive ? "rgba(179,38,30,0.45)" : "rgba(180,120,0,0.4)");
     const title = document.createElement("div");
-    title.textContent = c.destructive ? "Please confirm destructive reset" : "Please confirm";
+    title.textContent = c.title || (c.destructive ? "Please confirm destructive reset" : "Please confirm");
     title.style.fontWeight = "700";
     title.style.marginBottom = "2px";
     card.appendChild(title);

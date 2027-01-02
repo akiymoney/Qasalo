@@ -7,6 +7,7 @@ import requests
 
 import db
 import crm
+import records
 from crm import STAGES
 
 
@@ -37,7 +38,10 @@ INSTRUCTIONS = (
     "action occurred merely because the operating reference describes it. "
     "You cannot change records directly. To add or change data, call the write tools "
     "(add_seller, update_seller, update_property, add_county, update_county, record_note, "
-    "create_task, complete_task). "
+    "create_task, complete_task, insert_record, update_record, delete_records, file_action). "
+    "read_records reads every table, so use it for anything the other read tools do not cover. "
+    "A delete is permanent and owner-only: prepare one only when the owner clearly asks, say how many "
+    "records it removes, and say it needs the owner to type the phrase on the card. "
     "They only PREPARE changes: the system then shows the owner a Confirm card, and nothing is "
     "saved until the owner taps Confirm. After preparing, say briefly what you prepared "
     "and that it awaits confirmation. Never say a change is saved. If a seller owns "
@@ -66,10 +70,10 @@ INSTRUCTIONS = (
     "You cannot send mail, make calls, make offers, sign contracts or take payments; "
     "say those need the owner's approval and are not built yet. If a field is not "
     "stored, say it is not stored. "
-    "When the owner asks for a phone number, email or mailing address, call "
-    "show_contacts. The system then displays contact cards under your reply. Never "
-    "write phone numbers, emails or street addresses yourself; say the contact card is "
-    "shown below. "
+    "When the owner asks for a phone number or email, call show_contacts. The system then "
+    "displays contact cards under your reply. You never see phone numbers or emails and must "
+    "never write one yourself; say the contact card is shown below. Mailing addresses are county "
+    "public records: you may read them with read_records and state them. "
     "'New sellers' means sellers added in the last 7 days (use added_since). "
     "Be brief. Answer exactly once. Never repeat yourself or add filler. Never use "
     "tables or markdown; use short plain lines, one record per line. If a question is "
@@ -97,18 +101,22 @@ INSTRUCTIONS = (
     "county name alone can merge counties in different states. Neither tool sums, averages or "
     "groups for you. "
     "Properties, as your tools show them: id, apn, county, state, acres, status, asking price, "
-    "owner and last-updated date. They have no address and no notes field. "
-    "Sellers: name, date added, a responded flag with a last-response date, and one free-text "
+    "owner, last-updated date, qualification status, exit reason, exit date and source. They have "
+    "no address and no notes field. "
+    "Sellers: name, date added, a responded flag with a last-response date, entity type, "
+    "relationship status, Do Not Contact flag and date, mailing address and one free-text "
     "note. record_note attaches a note to a seller or a property, never to a county; "
     "county-level text goes only in the county notes field through update_county. "
     "A free-text note is not structured data: you cannot filter, total or compare what is "
     "written in it. A calculation from stored rows is not a stored value; say it would be "
     "calculated, not stored. "
     "These have no field and no tool: market price per acre, zoning, response rates to "
-    "mailings, time from contact to contract, contact preferences, sales trends, GIS or "
+    "time from contact to contract, contact preferences, sales trends, GIS or "
     "boundary data, demographics, mailing-list quality and competition. You may suggest "
-    "recording some of them in a note, but say it would be free text only. You cannot see "
-    "mailing campaigns or contracts. "
+    "recording some of them in a note, but say it would be free text only. Campaigns, campaign "
+    "recipients, opportunities, ownership records, folders and files, the audit log and CSV run "
+    "records are stored and readable with read_records. Contracts, offers made and payments have no "
+    "record type. "
     "CSV lists: the owner uploads a list with the paperclip in this chat. You can work with it only "
     "through list_csv_uploads, suggest_csv_mapping, clean_csv and get_csv_run_status. You see file "
     "names, column names and counts, never the rows, so you never see a phone number or an email "
@@ -636,10 +644,23 @@ def _prepare_crm(ctx, _k, **kw):
     return crm.prepare(ctx, _k, **{k: v for k, v in kw.items() if k != "kind"})
 
 
-for _kind in crm.BUILDERS:
+for _kind in crm.WRITE_KINDS:
     TOOL_FUNCS[_kind] = (
         lambda ctx, _k=_kind, **kw: _prepare_crm(ctx, _k, **kw)
     )
+
+
+def read_records(ctx, **kw):
+    ok, err = _db_ready()
+    if not ok:
+        return {"error": err}
+    try:
+        return records.read_records(ctx, **kw)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+
+TOOL_FUNCS["read_records"] = read_records
 
 
 def _prepare_crm_reset(ctx):
@@ -768,6 +789,44 @@ TOOLS = [
           "PREPARE marking an open task complete (owner must confirm). task_id comes "
           "from list_tasks; never guess it.",
           {"task_id": {"type": "integer"}}, ["task_id"]),
+    _tool("read_records",
+          "Read any table. Tables and columns (phone and email are never available): "
+          + records.schema_text() + ". where is a list of {column, op, value}; op is eq, ne, gt, gte, "
+          "lt, lte, like or is_null (dates YYYY-MM-DD). Returns total_matches and up to limit rows "
+          "(default 25, max 50). group_by returns counts per value instead of rows. Archived folders "
+          "and files are hidden unless include_archived is true.",
+          {"table": {"type": "string", "enum": records.READ_TABLES},
+           "where": {"type": "array", "items": {"type": "object", "properties": {
+               "column": STR, "op": STR, "value": {}}, "required": ["column"]}},
+           "columns": {"type": "array", "items": STR}, "order_by": STR,
+           "descending": {"type": "boolean"}, "limit": {"type": "integer"},
+           "group_by": STR, "include_archived": {"type": "boolean"}}, ["table"]),
+    _tool("insert_record",
+          "PREPARE adding a row to a table (owner must confirm). values maps column to value. Use "
+          "add_seller, add_county, record_note and create_task for sellers, counties, notes and "
+          "tasks. Properties get their id automatically. Dates YYYY-MM-DD.",
+          {"table": {"type": "string", "enum": records.INSERT_TABLES},
+           "values": {"type": "object"}}, ["table", "values"]),
+    _tool("update_record",
+          "PREPARE changing columns of one row (owner must confirm). id is the row's id from "
+          "read_records. Only the columns in values change. Phone and email go through update_seller.",
+          {"table": {"type": "string", "enum": records.UPDATE_TABLES},
+           "id": {"type": ["string", "integer"]}, "values": {"type": "object"}}, ["table", "id", "values"]),
+    _tool("delete_records",
+          "PREPARE permanently deleting rows (up to 100, one table). Owner-only: the card asks the "
+          "owner to type a phrase, and a delete is confirmed alone. Nothing cascades: rows that "
+          "other rows point to can go only after those rows, so prepare the children first in the "
+          "same turn. Use only when the owner clearly asks to delete. Files and folders are archived, "
+          "never deleted.",
+          {"table": {"type": "string", "enum": records.DELETE_TABLES},
+           "ids": {"type": "array", "items": {"type": ["string", "integer"]}}}, ["table", "ids"]),
+    _tool("file_action",
+          "PREPARE a File Manager change (owner must confirm): create_folder (name, optional "
+          "parent_id), rename_folder/rename_file (id, name), move_folder (id, parent_id or none for "
+          "the top level), move_file (id, folder_id), archive_folder/archive_file/restore_folder/"
+          "restore_file (id). Archiving hides; nothing is deleted. You cannot upload or read file contents.",
+          {"op": {"type": "string", "enum": list(records.FILE_OPS)}, "id": {"type": "integer"},
+           "name": STR, "parent_id": {"type": "integer"}, "folder_id": {"type": "integer"}}, ["op"]),
 ]
 
 
@@ -877,7 +936,7 @@ def answer(history):
             result = run_tool(tool_name, args, ctx)
             if isinstance(result, dict) and result.get("reply_override"):
                 reply_override = result["reply_override"]
-            if (tool_name in crm.BUILDERS or tool_name == "prepare_crm_reset") and isinstance(result, dict) and result.get("error"):
+            if (tool_name in crm.WRITE_KINDS or tool_name == "prepare_crm_reset") and isinstance(result, dict) and result.get("error"):
                 failed_write_err = result["error"]
             msgs.append({"role": "tool", "tool_call_id": c["id"],
                          "content": json.dumps(result, default=str)})
