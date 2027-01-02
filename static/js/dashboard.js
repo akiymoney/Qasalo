@@ -39,6 +39,7 @@
 
   // ---------- Pipeline card ----------
   var PIPE_COLORS = {
+    "Web lead": "var(--mut)",
     "Researched": "var(--blue)",
     "Contacted": "var(--peach)",
     "Negotiating": "var(--coral)",
