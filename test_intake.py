@@ -196,7 +196,14 @@ check("seller fields", s and s[0]["name"] == "Ann Owner" and s[0]["email"] == "a
 check("property fields", p and p[0]["county"] == "Walker" and p[0]["state"] == "TX" and p[0]["apn"] == "R-1234"
       and p[0]["acres"] == 12.5 and p[0]["asking"] == 45000 and p[0]["owner_id"] == "S01"
       and p[0]["source"] == "website" and p[0]["qualification_status"] == "Web lead"
-      and p[0]["status"] is None and p[0]["id"] == j["ref"], p)
+      and p[0]["status"] == "Web lead" and p[0]["id"] == j["ref"], p)
+import crm, gm  # noqa: E402
+check("Web lead is the first pipeline stage", crm.STAGES[0] == "Web lead" and len(crm.STAGES) == 7, crm.STAGES)
+check("the dashboard counts the new lead in its own stage", (db.dashboard_summary().get("by_stage") or {}).get("Web lead") == 1,
+      db.dashboard_summary().get("by_stage"))
+check("Qalo's stage tools accept Web lead", all("Web lead" in t["function"]["parameters"]["properties"]["status"]["enum"]
+      for t in gm.TOOLS if t["function"]["name"] in ("search_properties", "update_property")
+      and "status" in t["function"]["parameters"]["properties"]) , "tool enums")
 a = run("SELECT * FROM activity")
 check("the seller's own words are kept as one note", len(a) == 1 and a[0]["seller_id"] == "S01"
       and a[0]["property_id"] == p[0]["id"] and "Inherited from my father" in a[0]["note"]
@@ -328,7 +335,7 @@ check("a body over 6765 bytes is refused (413)", r.status_code == 413 and count(
 r, j = post(good(extra_field="x", role="admin", id="S99", status="Sold", owner_id="S01"), ip="6.6.6.9")
 check("extra fields are ignored, not stored", r.status_code == 200
       and run("SELECT id FROM sellers ORDER BY id DESC LIMIT 1")[0]["id"] != "S99"
-      and run("SELECT status FROM properties ORDER BY id DESC LIMIT 1")[0]["status"] is None)
+      and run("SELECT status FROM properties ORDER BY id DESC LIMIT 1")[0]["status"] == "Web lead")
 
 print("6. robots")
 clear()

@@ -7,7 +7,7 @@ accepts only the fields below, and it limits how often anyone can use it.
 
 What a submission becomes:
   sellers     name, phone, email, responded = true, relationship_status 'Responded'
-  properties  apn, county, state, acres, asking, source 'website', qualification_status 'Web lead', stage left empty
+  properties  apn, county, state, acres, asking, source 'website', qualification_status 'Web lead', stage 'Web lead'
   activity    one note holding the seller's own words (description, history, paperwork)
   tasks       "Review new web lead", due today
   audit_log   one row: what was added and the consent that was ticked (phone and email are not copied there)
@@ -182,7 +182,7 @@ def save(v):
                     "relationship_status) VALUES (%s,%s,%s,%s,TRUE,CURRENT_DATE,%s,CURRENT_DATE,'Responded')",
                     (sid, v["name"], v["phone"] or None, v["email"] or None, "Came in through the website form"))
         cur.execute("INSERT INTO properties (id, apn, county, state, acres, status, owner_id, asking, updated, "
-                    "source, qualification_status) VALUES (%s,%s,%s,%s,%s,NULL,%s,%s,CURRENT_DATE,'website',"
+                    "source, qualification_status) VALUES (%s,%s,%s,%s,%s,'Web lead',%s,%s,CURRENT_DATE,'website',"
                     "'Web lead')", (pid, v["apn"] or None, v["county"], v["state"], v["acres"], sid, v["asking"]))
         words = v["description"] or "(nothing written)"
         cur.execute("INSERT INTO activity (seller_id, property_id, kind, note) VALUES (%s,%s,'note',%s)",

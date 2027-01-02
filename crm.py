@@ -12,7 +12,7 @@ import db
 
 bp = Blueprint("crm", __name__)
 
-STAGES = ["Researched", "Contacted", "Negotiating", "Under Contract", "Listed", "Sold"]
+STAGES = ["Web lead", "Researched", "Contacted", "Negotiating", "Under Contract", "Listed", "Sold"]
 KINDS = ["call", "email", "visit", "note"]
 SELLER_FIELDS = {"phone", "email", "mailing_address", "note"}
 PROPERTY_FIELDS = {"status", "asking"}
